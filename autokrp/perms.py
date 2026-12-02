@@ -16,7 +16,7 @@ FEATURE_TITLES = {"monitor": "مانیتورینگ", "term": "ترمینال و 
                   "apitool": "ابزار API"}
 FEATURE_API = {
     "monitor": {"mon_list", "mon_report", "mon_icons", "mon_sound_get", "mon_sound_set", "mon_check_now", "mon_save",
-                "mon_delete", "mon_toggle", "mon_icon_upload", "mon_snmp_live", "mon_snmp_series", "mon_snmp_watch",
+                "mon_delete", "mon_toggle", "mon_icon_upload", "mon_snmp_live", "mon_snmp_series", "mon_snmp_watch", "mon_snmp_fast",
                 "snmp_cred_list", "snmp_cred_save", "snmp_cred_delete", "snmp_test", "snmp_walk",
                 "mon_maint_list", "mon_maint_save", "mon_maint_delete", "mon_parent_group", "mon_noc",
                 "mon_events_query", "mon_events_status", "mon_events_cfg_save", "mon_topo", "mon_topo_scan", "mon_topo_apply",
@@ -30,7 +30,7 @@ FEATURE_API = {
                 # 1.27.1: MIB سازنده‌ها ← نوع دستگاه خودکار
                 "mib_list", "mib_upload", "mib_delete", "mib_compile", "mib_types"},
     "term": {"term_open", "term_break", "serial_ports", "term_snips_save", "term_read", "term_write", "term_resize", "term_close", "term_list", "term_stats", "term_log", "conn_cancel",
-             "xfer_open", "xfer_conns", "xfer_ls", "xfer_mkdir", "xfer_delete", "xfer_rename", "xfer_read_text", "xfer_write_text", "xfer_text_versions", "xfer_text_version", "xfer_close", "xfer_put_begin",
+             "xfer_open", "xfer_from_term", "xfer_conns", "xfer_ls", "xfer_mkdir", "xfer_delete", "xfer_rename", "xfer_read_text", "xfer_write_text", "xfer_text_versions", "xfer_text_version", "xfer_close", "xfer_put_begin",
              "xfer_put", "xfer_get", "xfer_local", "local_ls", "xfer_jobs", "xfer_cancel", "xfer_clear", "xfer_clear_one", "tftp_start",
              "tftp_status", "tftp_stop", "tftp_add_local", "tftp_remove", "tftp_received_get"},
 }
@@ -149,7 +149,7 @@ OPERATOR = {"net_oui", "net_rdap", "net_trace_start", "net_locate_targets", "net
             "export_ips", "export_run_files", "save_export", "save_export_many", "open_folder", "asset_save",
             "api_conn_save", "api_conn_delete", "api_req_save", "api_req_delete", "api_send"}      # 1.40: سطح «اجرا»ی ابزار API لازم است
 # اپراتوری که دسترسی «مانیتورینگ» دارد (هدف‌ها و پروفایل‌های شخصی خودش؛ هدف مشترک فقط ادمین)
-OPERATOR_MON = {"mon_save", "mon_delete", "mon_toggle", "mon_icon_upload", "mon_snmp_watch", "snmp_cred_list", "snmp_cred_save",
+OPERATOR_MON = {"mon_save", "mon_delete", "mon_toggle", "mon_icon_upload", "mon_snmp_watch", "mon_snmp_fast", "snmp_cred_list", "snmp_cred_save",
                 "snmp_cred_delete", "snmp_test", "snmp_walk", "mon_maint_save", "mon_maint_delete", "mon_parent_group",
                 # 1.27.1: فهرست نوع‌های دستگاه از MIB برای فرم هدف (بارگذاری MIB فقط ادمین)
                 "mib_types",
@@ -160,7 +160,7 @@ OPERATOR_MON = {"mon_save", "mon_delete", "mon_toggle", "mon_icon_upload", "mon_
                 # 1.35: قالب نمایش و پورت‌های نمایشی هدف‌هایی که خودش اجازه‌ی ویرایش دارد
                 "mon_tpl_set", "mon_show_ports"}
 # اپراتوری که «ترمینال و انتقال فایل» دارد
-OPERATOR_TERM = {"xfer_open", "xfer_conns", "xfer_ls", "xfer_mkdir", "xfer_delete", "xfer_rename", "xfer_read_text", "xfer_write_text", "xfer_text_versions", "xfer_text_version", "xfer_close",
+OPERATOR_TERM = {"xfer_open", "xfer_from_term", "xfer_conns", "xfer_ls", "xfer_mkdir", "xfer_delete", "xfer_rename", "xfer_read_text", "xfer_write_text", "xfer_text_versions", "xfer_text_version", "xfer_close",
                  "xfer_put_begin", "xfer_put", "xfer_get", "xfer_local", "local_ls", "xfer_jobs", "xfer_cancel", "xfer_clear", "xfer_clear_one",
                  "tftp_start", "tftp_status", "tftp_stop", "tftp_add_local", "tftp_remove", "tftp_received_get",
                  "term_open", "term_read", "term_write", "term_resize", "term_close", "term_list", "term_stats", "term_log",
@@ -301,7 +301,7 @@ SUB_API = {
     "monitor.dash": {"dash_list", "dash_save", "dash_delete", "dash_admin_list", "dash_admin_delete"},
     "ssh.backup": {"backup_overview", "backup_versions", "backup_view", "backup_delete", "backup_diff", "backup_export", "backup_export_latest", "backup_now"},
     "ssh.fbackup": {"fbk_list", "fbk_save", "fbk_delete", "fbk_run", "fbk_cancel", "fbk_test", "fbk_pick_dir"},
-    "term.xfer": {"xfer_open", "xfer_conns", "xfer_ls", "xfer_mkdir", "xfer_delete", "xfer_rename", "xfer_read_text", "xfer_write_text", "xfer_text_versions", "xfer_text_version", "xfer_close", "xfer_put_begin", "xfer_put", "xfer_get",
+    "term.xfer": {"xfer_open", "xfer_from_term", "xfer_conns", "xfer_ls", "xfer_mkdir", "xfer_delete", "xfer_rename", "xfer_read_text", "xfer_write_text", "xfer_text_versions", "xfer_text_version", "xfer_close", "xfer_put_begin", "xfer_put", "xfer_get",
                   "xfer_local", "local_ls", "xfer_jobs", "xfer_cancel", "xfer_clear", "xfer_clear_one"},
     "term.tftp": {"tftp_start", "tftp_status", "tftp_stop", "tftp_add_local", "tftp_remove", "tftp_received_get"},
     "term.serial": {"serial_ports"},

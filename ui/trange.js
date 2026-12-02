@@ -133,7 +133,7 @@ function trCustom(from, to) {
 function trResNote(r) {
   if (!r || !r.step) return "";
   // جمله‌ی کامل با جای مقدار تا ترجمه‌ی رابط الگو را پیدا کند
-  const st = r.step < 3600 ? I18N.t(`هر نقطه = ${num(r.step / 60)} دقیقه`) : r.step < 86400 ? I18N.t(`هر نقطه = ${num(r.step / 3600)} ساعت`) : I18N.t(`هر نقطه = ${num(r.step / 86400)} روز`);
+  const st = r.step < 60 ? I18N.t(`هر نقطه = ${num(r.step)} ثانیه`) : r.step < 3600 ? I18N.t(`هر نقطه = ${num(r.step / 60)} دقیقه`) : r.step < 86400 ? I18N.t(`هر نقطه = ${num(r.step / 3600)} ساعت`) : I18N.t(`هر نقطه = ${num(r.step / 86400)} روز`);
   const old = r.res === "hour" && r.step < 86400 && (r.until - r.since) <= 8 * 86400 ? " · " + I18N.t("داده‌ی دقیق‌تر برای این بازه نگه داشته نشده است (فقط چند روز اخیر)") : "";
   return st + old;
 }

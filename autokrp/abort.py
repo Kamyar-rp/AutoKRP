@@ -25,9 +25,24 @@ class Aborted(Exception):
 class Attempt:
     def __init__(self):
         self.cancelled = False
+        self.timed_out = False        # 1.59.13: لغو به‌خاطر مهلت اتصال (نه کاربر)
         self.created = time.time()
         self._socks = []
+        self._closers = []
         self._lock = threading.Lock()
+
+    def on_cancel(self, fn):
+        """1.59.13: تابعی (مثلاً Transport.close) که با لغو صدا زده شود؛ انتظار handshake را هم فوراً قطع می‌کند."""
+        with self._lock:
+            if not self.cancelled:
+                self._closers.append(fn)
+                return
+        fn()
+
+    def expire(self):
+        """لغو به‌خاطر تمام شدن مهلت اتصال."""
+        self.timed_out = True
+        self.cancel()
 
     def check(self):
         if self.cancelled:
@@ -37,6 +52,12 @@ class Attempt:
         with self._lock:
             self.cancelled = True
             socks, self._socks = self._socks, []
+            closers, self._closers = self._closers, []
+        for fn in closers:
+            try:
+                fn()
+            except Exception:  # nosec B110 — بستن بهترین‌تلاش هنگام لغو
+                pass
         for s in socks:
             try:
                 s.shutdown(socket.SHUT_RDWR)

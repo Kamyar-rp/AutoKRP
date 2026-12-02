@@ -91,6 +91,7 @@ function termRoot() {
       <button class="btn sm primary" id="termNew"><svg><use href="#i-term"/></svg>اتصال تازه</button>
       <button class="btn sm ghost" id="termSnipBtn" title="دستورهای ذخیره‌شده: با یک کلیک به ترمینال فعال (یا همه، در حالت MultiExec) فرستاده می‌شوند">دستورها ▾</button>
       <button class="btn sm ghost" id="termMulti" title="MultiExec: هر چه تایپ یا ارسال کنید هم‌زمان به همه‌ی ترمینال‌های تیک‌خورده می‌رود">MultiExec</button>
+      <button class="btn sm ghost" id="termXfer" title="انتقال فایل (SFTP) با همین سرور و همین یوزر، در پوشه‌ی فعلی ترمینال؛ بدون اتصال و رمز دوباره" ${axOk("term.xfer") ? "" : "hidden"}>انتقال فایل</button>
       <div class="term-tools">
         <button class="btn sm ghost" id="termFindBtn" title="جست‌وجو در متن همین ترمینال (Ctrl+Shift+F)">جست‌وجو</button>
         <button class="btn sm ghost" id="termLogBtn" title="ذخیره‌ی متن کل این نشست، از اول تا الان، در یک فایل txt. لاگ فقط در حافظه است و با بستن ترمینال پاک می‌شود.">ذخیره‌ی لاگ</button>
@@ -114,6 +115,7 @@ function termRoot() {
     $("#sshBody").after(r);
     $("#termNew").onclick = () => termConnectDlg();
     $("#termMulti").onclick = () => termMultiToggle();
+    $("#termXfer").onclick = (e) => termToXfer(e.currentTarget);
     $("#termSnipBtn").onclick = () => { const b = $("#termSnips"); b.hidden = !b.hidden; if (!b.hidden) termSnipsRender(); };
     $("#termFindBtn").onclick = () => termFindOpen();
     $("#termLogBtn").onclick = (e) => termSaveLog(e.currentTarget);
@@ -138,6 +140,34 @@ function termRoot() {
 /* --- جست‌وجو در متن ترمینال فعال (افزونه‌ی رسمی xterm) و ذخیره‌ی لاگ نشست (1.54) --- */
 const TFIND_DECO = { matchBackground: "#7c5a00", matchOverviewRuler: "#c9a227", activeMatchBackground: "#d97706", activeMatchColorOverviewRuler: "#f59e0b" };
 function termCur() { return TERM.tabs.find((x) => x.id === TERM.active); }
+/* 1.59.14: پوشه‌ی فعلی از prompt ترمینال (فقط اگر کامل باشد: user@host:/path$ یا user@host:~/x#)؛ وگرنه null = پوشه‌ی خانه */
+function termCwd(t) {
+  try {
+    const b = t.term.buffer.active, y0 = b.baseY + b.cursorY;
+    for (let y = y0; y >= Math.max(0, y0 - 3); y--) {
+      const ln = b.getLine(y); if (!ln) continue;
+      const txt = ln.translateToString(true);
+      const m = txt.match(/[\w.-]+@[\w.-]+:((?:~|\/)[^\s$#>]*)\s*[$#%>]\s*$/) || txt.match(/^\[?[\w.-]+@[\w.-]+\s+((?:~|\/)[^\]\s]*)\]?\s*[$#%]\s*$/);
+      if (m) return m[1];
+    }
+  } catch (_) { /* بافر در دسترس نیست */ }
+  return null;
+}
+async function termToXfer(btn) {
+  const t = termCur();
+  if (!t || t.closed) return toast("ترمینال فعالی باز نیست", "warn");
+  if (t.proto !== "ssh") return toast("انتقال فایل فقط روی ترمینال SSH است (نه Telnet یا کابل کنسول).", "warn");
+  const cwd = termCwd(t);
+  const r = await withSpin(btn, () => api("xfer_from_term", t.id));
+  if (!r.ok) return toast(r.error, "error");
+  const c = r.conn;
+  const path = cwd ? (cwd === "~" ? c.home : cwd.startsWith("~/") ? `${c.home.replace(/\/+$/, "")}/${cwd.slice(2)}` : cwd) : c.home;
+  XF.termOf = XF.termOf || {}; XF.termOf[c.id] = t.id;
+  c.cwd = path;                       // فهرست اول همین پوشه (اگر نبود، xfRemoteGo خودش به خانه برمی‌گردد)
+  XF.sub = "files"; XF.cur = c; XF.rsel.clear();
+  SSH.tab = "xfer"; renderSsh();
+  toast(`انتقال فایل روی همان اتصال ترمینال باز شد${cwd ? "" : " (پوشه‌ی خانه)"}`, "ok");
+}
 function termFindOpen() {
   const t = termCur(), bar = $("#termFind"); if (!t || !bar) return;
   if (!t.search) return toast("جست‌وجو در این ترمینال در دسترس نیست.", "warn");
@@ -564,7 +594,8 @@ async function sshXfer() {
 function xfRenderFiles() {
   const conns = XF.conns;
   $("#xfMain").innerHTML = `<div class="xf-conns">${conns.map((c) => `<div class="term-tab ${XF.cur && c.id === XF.cur.id ? "on" : ""}" data-xc="${c.id}"><span class="tag info">${c.proto.toUpperCase()}</span><span class="tt">${esc(c.title)}</span><button class="x" data-xclose="${c.id}" title="قطع اتصال"><svg><use href="#i-x"/></svg></button></div>`).join("")}
-      <button class="btn sm primary" id="xfNew">اتصال تازه</button></div>
+      <button class="btn sm primary" id="xfNew">اتصال تازه</button>${(() => { const tid = XF.cur && XF.termOf && XF.termOf[XF.cur.id];
+        return tid && TERM.tabs.some((x) => x.id === tid && !x.closed) ? `<button class="btn sm ghost" id="xfBackTerm" data-tid="${esc(tid)}">بازگشت به ترمینال</button>` : ""; })()}</div>
     <div class="xf-panes ${XF.desktop ? "" : "web"}">
       <div class="xf-pane ${XF.focus === "l" ? "act" : ""}" id="xfLocal"></div>
       <div class="xf-pane ${XF.focus === "r" ? "act" : ""}" id="xfRemote"></div>
@@ -573,6 +604,7 @@ function xfRenderFiles() {
   $$("[data-xc]").forEach((el) => (el.onclick = (e) => { if (e.target.closest("[data-xclose]")) return; XF.cur = XF.conns.find((c) => c.id === el.dataset.xc); XF.rsel.clear(); xfRenderFiles(); }));
   $$("[data-xclose]").forEach((b) => (b.onclick = async () => { await api("xfer_close", b.dataset.xclose); if (XF.cur && XF.cur.id === b.dataset.xclose) XF.cur = null; sshXfer(); }));
   $("#xfNew").onclick = () => xfConnectDlg();
+  const bt = $("#xfBackTerm"); if (bt) bt.onclick = () => { const id = bt.dataset.tid; SSH.tab = "term"; renderSsh(); setTimeout(() => termActivate(id), 80); };
   xfRenderLocal(); xfRenderRemote();
 }
 

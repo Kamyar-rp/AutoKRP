@@ -327,6 +327,7 @@ class Conn:
         self.last = time.time()
         self.home = "/"
         self.closed = False
+        self.shared = False             # 1.59.14: روی اتصال SSH ترمینال؛ بستن فقط کانال SFTP، نه خود ترمینال
 
     def public(self):
         return {"id": self.id, "proto": self.proto, "title": self.title, "host": self.host, "port": self.port,
@@ -384,7 +385,7 @@ class Conn:
 
     def close(self):
         self.closed = True
-        for c in (self.sftp, self.cli):
+        for c in (self.sftp,) if self.shared else (self.sftp, self.cli):
             try:
                 c and c.close()
             except Exception:
@@ -446,13 +447,21 @@ class Conn:
         path = clean_rpath(path)
         with self.lock:
             self.last = time.time()
-            if self.proto == "sftp":
-                (self.sftp.rmdir if is_dir else self.sftp.remove)(path)
-            elif self.proto in ("ftp", "ftps"):
-                self._ftp_alive()
-                (self.ftp.rmd if is_dir else self.ftp.delete)(path)
-            else:
+            if self.proto not in ("sftp", "ftp", "ftps"):
                 raise XferError("در SCP حذف ممکن نیست.")
+            try:
+                if self.proto == "sftp":
+                    (self.sftp.rmdir if is_dir else self.sftp.remove)(path)
+                else:
+                    self._ftp_alive()
+                    (self.ftp.rmd if is_dir else self.ftp.delete)(path)
+            except (OSError, EOFError, ftplib.Error) as e:      # 1.59.19: پیام خام سرور (OSError: The directory is not empty) به کاربر نمی‌رسد
+                m = str(e).lower()
+                if is_dir and ("not empty" in m or "notempty" in m or getattr(e, "errno", None) in (39, 41, 145)):
+                    raise XferError("پوشه خالی نیست؛ اول محتوای آن را حذف کنید.") from None
+                if "permission" in m or "denied" in m:
+                    raise XferError("اجازه‌ی حذف ندارید.") from None
+                raise XferError("حذف انجام نشد: " + str(e)[:200]) from None
 
     def rename(self, a, b):
         a, b = clean_rpath(a), clean_rpath(b)
@@ -616,8 +625,33 @@ class XferManager:
             self.conns[c.id] = c
         return {"conn": c.public()}
 
+    def attach(self, owner, client, title, host, port, user=""):
+        """1.59.14: انتقال فایل SFTP روی همان اتصال SSH ترمینال باز (بدون اتصال و رمز دوباره)."""
+        with self._lock:
+            if len([c for c in self.conns.values() if c.owner == owner]) >= MAX_CONN_PER_USER:
+                raise XferError(f"حداکثر {MAX_CONN_PER_USER} اتصال انتقال فایل باز برای هر کاربر.")
+        tr = client.get_transport() if client else None
+        if tr is None or not tr.is_active():
+            raise XferError("اتصال ترمینال بسته شده است.")
+        c = Conn(owner, "sftp", {"host": host, "port": port, "name": title}, {"username": user}, {"port": port})
+        c.cli, c.shared = client, True
+        try:
+            c.sftp = c._sftp_new()
+            c.home = c.sftp.normalize(".") or "/"
+        except Exception as e:
+            c.close()
+            raise XferError(f"SFTP روی این دستگاه فعال نیست ({e}). از «انتقال فایل» با SCP یا TFTP امتحان کنید.") from None
+        with self._lock:
+            self.conns[c.id] = c
+        return {"conn": c.public()}
+
     def get(self, cid, owner):
         c = self.conns.get(str(cid))
+        if c and c.shared and not c.closed:
+            tr = c.cli.get_transport() if c.cli else None
+            if tr is None or not tr.is_active():           # ترمینالِ صاحب این اتصال بسته شد
+                self._drop_conn(c)
+                raise XferError("ترمینالی که این انتقال فایل روی آن باز شده بود بسته شد؛ دوباره وصل شوید.")
         if not c or c.owner != owner or c.closed:
             raise XferError("اتصال انتقال فایل پیدا نشد یا بسته شده است؛ دوباره وصل شوید.")
         c.last = time.time()

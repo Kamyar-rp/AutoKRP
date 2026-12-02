@@ -179,6 +179,9 @@ function snEditHtml(t) {
     <details class="sn-det" ${c.watch.length ? "open" : ""}><summary>پورت‌هایی که هشدار بدهند (${num(c.watch.length)})</summary>
       <textarea id="snWatch" rows="3" class="ltr" placeholder="Gi1/0/1&#10;Te1/1/1">${esc(c.watch.join("\n"))}</textarea>
       <p class="hint">همه‌ی پورت‌ها همیشه خوانده و با ترافیک نشان داده می‌شوند؛ تیک فقط یعنی این پورت «پیگیری» شود: اگر قطع شد یا مصرف و خطایش از آستانه گذشت، هشدار (صدا، اعلان و ایمیل) بدهد. بدون تیک هیچ هشداری برای پورت نیست. هر خط نام یک پورت (ifName، مثل Gi1/0/1)؛ بعد از «تست اتصال» از فهرست تیک بزنید. در صفحه‌ی جزئیات هدف هم قابل تغییر است.</p><div id="snWatchPick"></div></details>
+    <details class="sn-det" ${(c.fast_ports || []).length ? "open" : ""}><summary>⚡ پایش سریع پورت‌ها (${num((c.fast_ports || []).length)})</summary>
+      <textarea id="snFast" rows="2" class="ltr" placeholder="Te1/1/1">${esc((c.fast_ports || []).join("\n"))}</textarea>
+      <small class="hint">حداکثر ۸ پورت؛ ترافیک این پورت‌ها هر چند ثانیه خوانده می‌شود (فاصله و نگهداری: تنظیمات ← مانیتورینگ). از تب «پورت‌ها» هم با ستون ⚡ می‌شود.</small></details>
     <details class="sn-det" ${c.oids.length ? "open" : ""}><summary>OIDهای دستی (${num(c.oids.length)})</summary>
       <div class="table-wrap inner"><table class="grid sn-oids"><thead><tr><th>نام</th><th>OID</th><th>نوع</th><th>واحد</th><th>ضریب</th><th>هشدار</th><th>بحرانی</th><th>جهت</th><th>مقدار مورد انتظار (متن)</th><th>نمودار</th><th></th></tr></thead><tbody id="snOidRows"></tbody></table></div>
       <button type="button" class="btn sm" id="snOidAdd" style="margin-top:6px">+ OID</button>
@@ -304,7 +307,7 @@ function snEditCollect(m) {
   }).filter((o) => o.oid);
   const vsel = $("#snVendor", m).value;               // «نوع دستگاه» از MIB = عمومی + همان نوع (بدون تشخیص خودکار)
   return { vendor: vsel.startsWith("prof:") ? "generic" : vsel, profile: vsel.startsWith("prof:") ? vsel.slice(5) : "auto", collect, th, after: $("#snAfter", m).value, retries: $("#snRetries", m).value,
-    watch: $("#snWatch", m).value.split("\n").map((x) => x.trim()).filter(Boolean), oids, ...polDataCollect(m, "sn") };
+    watch: $("#snWatch", m).value.split("\n").map((x) => x.trim()).filter(Boolean), fast_ports: $("#snFast", m) ? $("#snFast", m).value.split("\n").map((x) => x.trim()).filter(Boolean) : [], oids, ...polDataCollect(m, "sn") };
 }
 
 /* ---------------------------------------------------------------- کارت */
@@ -354,17 +357,19 @@ async function snmpDetail(t, opt = {}) {
         if (D.liveOn && b.dataset.t !== "live") { D.liveOn = false; clearTimeout(D.liveT); api("mon_live_stop", t.id); }
         $$("#snTabs button", m).forEach((x) => x.classList.toggle("on", x === b)); D.tab = b.dataset.t; snRender(D); if (D.tab === "ports") snRefresh(D, true); }));
       snRefresh(D, true);
-      D.timer = setInterval(() => { if ($("#snBody", m)) snRefresh(D, false); }, 10000);
+      const tick = () => { if (!$("#snBody", m)) return; snRefresh(D, false); D.timer = setTimeout(tick, D.live && D.live.fast && D.live.fast.n ? Math.max(3, Math.min(10, D.live.fast.interval || 5)) * 1000 : 10000); };
+      D.timer = setTimeout(tick, 10000);
     } });
-  done.then(() => { clearInterval(D.timer); clearTimeout(D.liveT); if (D.liveOn) { D.liveOn = false; api("mon_live_stop", t.id); } });
+  done.then(() => { clearTimeout(D.timer); clearTimeout(D.liveT); if (D.liveOn) { D.liveOn = false; api("mon_live_stop", t.id); } });
 }
 async function snRefresh(D, force) {
-  const r = await api("mon_snmp_live", D.t.id, force ? 0 : D.live ? D.live.t : 0, true);
+  const r = await api("mon_snmp_live", D.t.id, force ? 0 : D.live ? D.live.t : 0, true, force ? 0 : D.live ? D.live.ft || 0 : 0);
   if (!r.ok || !D.m || !$("#snBody", D.m)) return;
   if (r.same) return;
   D.live = r.none ? null : r;
   snHead(D);
   if (D.tab === "live") return;                    // 1.37: جلسه‌ی زنده خودش به‌روز می‌شود
+  if (D.tab === "ports" && snPortsPatch(D)) return;   // 1.59.15: فقط خانه‌ها در جا به‌روز شوند (اسکرول، فوکوس و نمودار باز نپرد)
   if (D.tab !== "charts" || !D.chartsDone) snRender(D);
 }
 function snHead(D) {
@@ -500,6 +505,37 @@ function snSum(D, b, L) {
   $("#snSumCh", b).innerHTML = list.map((k, i) => `<div class="chart-card wide"><div class="chart-head"><h3>${C[k][0]}</h3>${PL[k]()}</div><div class="chart" id="snc${i + 1}"></div></div>`).join("");
   list.forEach((k, i) => snChart(D, $(`#snc${i + 1}`, b), "24h", C[k][1].slice(0, 8), { ...C[k][2], height: 170 }));
 }
+function snPStat(x) { return `<span class="tag ${x.admin !== 1 ? "mute" : x.oper === 1 ? "ok" : "err"}">${x.admin !== 1 ? esc(I18N.t("خاموش")) : esc(SN_OPER[x.oper] || x.oper)}</span>`; }
+function snPUtil(x) { return x.util === null || x.util === undefined ? "—" : `<span class="sn-bar"><i style="width:${Math.min(100, x.util)}%"></i></span> ${snPct(x.util)}`; }
+function snPErr(x) { return x.err_min ? num(x.err_min) : x.err_min === 0 ? "0" : "—"; }
+function snFastTagHtml(L) { return L.fast && L.fast.n ? `<span class="tag info" id="snFastTag" title="${esc(L.fast.err || "")}">⚡ ${num(L.fast.n)}/${num(L.fast.max)} · ${num(L.fast.interval)}s${L.fast.err ? " ⚠" : ""}</span>` : ""; }
+/** 1.59.15 (U2): به‌روزرسانی در جا؛ false = ساختار فرق دارد و باید جدول از نو ساخته شود */
+function snPortsPatch(D) {
+  const b = $("#snBody", D.m), L = D.live;
+  if (!b || !L || !$("#snPortChart", b)) return false;
+  const f = D.filter.toLowerCase();
+  const rows = (L.ifs || []).filter((x) => (D.pf === "all" || (D.pf === "up" && x.oper === 1) || (D.pf === "down" && x.admin === 1 && x.oper !== 1) || (D.pf === "watch" && x.watch))
+    && (!f || `${x.name} ${x.alias} ${x.descr}`.toLowerCase().includes(f))).slice(0, 500);
+  const trs = $$("tbody tr[data-pn]", b);
+  const byN = new Map(trs.map((t) => [t.dataset.pn, t]));      // ترتیب DOM ممکن است با مرتب‌سازی کاربر فرق کند
+  if (trs.length !== rows.length || rows.some((x) => !byN.has(x.name))) return false;
+  if (!!$("#snFastTag", b) !== !!(L.fast && L.fast.n)) return false;
+  const put = (tr, c, html, sv) => { const td = tr.querySelector(`[data-c="${c}"]`); if (!td) return; if (td.innerHTML !== html) td.innerHTML = html; if (sv !== undefined) td.dataset.sv = sv; };
+  rows.forEach((x) => {
+    const tr = byN.get(x.name);
+    put(tr, "st", snPStat(x)); put(tr, "sp", fmtSpeed(x.speed), x.speed || 0);
+    put(tr, "in", fmtBps(x.in_bps), x.in_bps ?? -1); put(tr, "out", fmtBps(x.out_bps), x.out_bps ?? -1);
+    put(tr, "ut", snPUtil(x), x.util ?? -1); put(tr, "er", snPErr(x), x.err_min ?? -1);
+    const w = tr.querySelector("[data-w]"), q = tr.querySelector("[data-fp]");
+    if (w && document.activeElement !== w) w.checked = !!x.watch;
+    if (q && document.activeElement !== q) q.checked = !!x.fastp;
+  });
+  const tg = $("#snFastTag", b);
+  if (tg) { const h = snFastTagHtml(L); if (tg.outerHTML !== h) tg.outerHTML = h; }
+  // 1.59.17 (V4): نمودار باز پورت با هر نوبت پایش (حداکثر هر ۲۵ ثانیه) از نو خوانده شود؛ کارت دوباره ساخته نمی‌شود
+  if (D.portRedraw && $("#snPcc", b) && Date.now() - (D.portRedrawAt || 0) > 25000) { D.portRedrawAt = Date.now(); D.portRedraw(); }
+  return true;
+}
 function snPorts(D, b, L) {
   const ae = document.activeElement, keep = ae && ae.id === "snPf" ? ae.selectionStart : null;   // نوشتن در جستجو با به‌روزرسانی زنده قطع نشود
   const all = L.ifs || [];
@@ -509,24 +545,35 @@ function snPorts(D, b, L) {
   const show = rows.slice(0, 500);
   b.innerHTML = `<div class="toolbar"><input type="search" id="snPf" class="search" placeholder="جستجوی پورت…" value="${esc(D.filter)}">
       <div class="seg" id="snPs">${[["all", "همه"], ["up", "وصل"], ["down", "قطع"], ["watch", "پیگیری‌شده"]].map(([k, n]) => `<button data-v="${k}" class="${D.pf === k ? "on" : ""}">${n}</button>`).join("")}</div>
-      <span class="muted">${num(rows.length)} پورت</span>${snPlus(D, "snmptab", { tab: "ports", pf: D.pf, n: 50 }, 6, 5, I18N.t("پورت‌ها"))}</div>
+      <span class="muted">${num(rows.length)} پورت</span>${snFastTagHtml(L)}${snPlus(D, "snmptab", { tab: "ports", pf: D.pf, n: 50 }, 6, 5, I18N.t("پورت‌ها"))}</div>
     <div id="snPortChart"></div>
-    <div class="table-wrap inner"><table class="grid"><thead><tr><th title="پیگیری: هشدار قطع، مصرف و خطا">پیگیری</th><th>پورت</th><th>توضیح</th><th>وضعیت</th><th>سرعت</th><th>ورودی</th><th>خروجی</th><th>مصرف</th><th>خطا/دقیقه</th></tr></thead><tbody>
-    ${show.map((x) => `<tr><td><input type="checkbox" data-w="${esc(x.name)}" ${x.watch ? "checked" : ""} ${D.t.can_edit ? "" : "disabled"}></td>
+    <div class="table-wrap inner"><table class="grid"><thead><tr><th title="پیگیری: هشدار قطع، مصرف و خطا">پیگیری</th><th title="پایش سریع: ترافیک این پورت هر چند ثانیه (تنظیمات ← مانیتورینگ)">⚡</th><th>پورت</th><th>توضیح</th><th>وضعیت</th><th>سرعت</th><th>ورودی</th><th>خروجی</th><th>مصرف</th><th>خطا/دقیقه</th></tr></thead><tbody>
+    ${show.map((x) => `<tr data-pn="${esc(x.name)}"><td><input type="checkbox" data-w="${esc(x.name)}" ${x.watch ? "checked" : ""} ${D.t.can_edit ? "" : "disabled"}></td>
+      <td><input type="checkbox" data-fp="${esc(x.name)}" ${x.fastp ? "checked" : ""} ${D.t.can_edit ? "" : "disabled"} title="پایش سریع"></td>
       <td class="ltr"><a href="#" class="link" data-pc="${esc(x.name)}" title="نمودار ترافیک">${esc(x.name)}</a></td><td class="bidi wrap">${esc(x.alias || "")}</td>
-      <td><span class="tag ${x.admin !== 1 ? "mute" : x.oper === 1 ? "ok" : "err"}">${x.admin !== 1 ? esc(I18N.t("خاموش")) : esc(SN_OPER[x.oper] || x.oper)}</span></td>
-      <td class="ltr" data-sv="${x.speed || 0}">${fmtSpeed(x.speed)}</td><td class="ltr" data-sv="${x.in_bps ?? -1}">${fmtBps(x.in_bps)}</td><td class="ltr" data-sv="${x.out_bps ?? -1}">${fmtBps(x.out_bps)}</td>
-      <td data-sv="${x.util ?? -1}">${x.util === null || x.util === undefined ? "—" : `<span class="sn-bar"><i style="width:${Math.min(100, x.util)}%"></i></span> ${snPct(x.util)}`}</td>
-      <td class="ltr" data-sv="${x.err_min ?? -1}">${x.err_min ? num(x.err_min) : x.err_min === 0 ? "0" : "—"}</td></tr>`).join("")}</tbody></table></div>
+      <td data-c="st">${snPStat(x)}</td>
+      <td class="ltr" data-c="sp" data-sv="${x.speed || 0}">${fmtSpeed(x.speed)}</td><td class="ltr" data-c="in" data-sv="${x.in_bps ?? -1}">${fmtBps(x.in_bps)}</td><td class="ltr" data-c="out" data-sv="${x.out_bps ?? -1}">${fmtBps(x.out_bps)}</td>
+      <td data-c="ut" data-sv="${x.util ?? -1}">${snPUtil(x)}</td>
+      <td class="ltr" data-c="er" data-sv="${x.err_min ?? -1}">${snPErr(x)}</td></tr>`).join("")}</tbody></table></div>
     ${rows.length > show.length ? `<div class="hint">فقط ۵۰۰ پورت نمایش داده می‌شود؛ جستجو کنید.</div>` : ""}`;
   if (keep !== null) { const i = $("#snPf", b); i.focus(); i.setSelectionRange(keep, keep); }
-  $("#snPf", b).oninput = (e) => { D.filter = e.target.value; snPorts(D, b, L); };
-  $$("#snPs button", b).forEach((x) => (x.onclick = () => { D.pf = x.dataset.v; snPorts(D, b, L); }));
+  $("#snPf", b).oninput = (e) => { D.filter = e.target.value; snPorts(D, b, D.live || L); };
+  $$("#snPs button", b).forEach((x) => (x.onclick = () => { D.pf = x.dataset.v; snPorts(D, b, D.live || L); }));
   $$("[data-w]", b).forEach((c) => (c.onchange = async () => {
     const r = await api("mon_snmp_watch", D.t.id, [c.dataset.w], c.checked);
     if (!r.ok) { c.checked = !c.checked; return toast(r.error, "error"); }
-    const it = all.find((x) => x.name === c.dataset.w); if (it) it.watch = c.checked;
+    const it = ((D.live && D.live.ifs) || all).find((x) => x.name === c.dataset.w); if (it) it.watch = c.checked;
     toast(c.checked ? "پورت پیگیری می‌شود" : "پیگیری پورت برداشته شد", "ok");
+  }));
+  $$("[data-fp]", b).forEach((c) => (c.onchange = async () => {      // 1.59.14
+    const r = await api("mon_snmp_fast", D.t.id, [c.dataset.fp], c.checked);
+    if (!r.ok) { c.checked = !c.checked; return toast(r.error, "error"); }
+    const it = ((D.live && D.live.ifs) || all).find((x) => x.name === c.dataset.fp); if (it) it.fastp = c.checked;
+    const LL = D.live || L;
+    if (LL.fast) LL.fast.n = r.fast_ports.length; else LL.fast = { n: r.fast_ports.length, max: r.max || 8, interval: r.interval || 5 };
+    LL.fast.max = r.max || LL.fast.max; LL.fast.interval = r.interval || LL.fast.interval;
+    snPorts(D, b, LL);                                   // 1.59.15: برچسب ⚡ n/8 تازه شود
+    toast(c.checked ? "پایش سریع پورت روشن شد" : "پایش سریع پورت خاموش شد", "ok");
   }));
   $$("[data-pc]", b).forEach((a) => (a.onclick = (e) => { e.preventDefault(); D.port = a.dataset.pc; snPortChart(D, $("#snPortChart", b)); }));
   if (D.port) snPortChart(D, $("#snPortChart", b));
@@ -543,7 +590,8 @@ function snPortChart(D, el) {
   const set = (R) => { monTrSet(R); trBar($("#snPr", el), bar); draw(); };
   const bar = { get: () => MON.tr, set, refresh: draw };
   trBar($("#snPr", el), bar);
-  $("#snPx", el).onclick = () => { D.port = null; el.innerHTML = ""; };
+  $("#snPx", el).onclick = () => { D.port = null; D.portRedraw = null; el.innerHTML = ""; };
+  D.portRedraw = draw; D.portRedrawAt = Date.now();
   draw();
 }
 function snHw(D, b, L) {

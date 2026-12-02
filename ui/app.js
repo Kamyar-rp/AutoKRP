@@ -301,6 +301,8 @@ if (WEB) {
 $("#nav").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-page]"); if (!b) return;
   if (S.page === "dash" && b.dataset.page !== "dash" && typeof dbCanLeave === "function" && !(await dbCanLeave())) return;   // 1.42: ویرایش ذخیره‌نشده‌ی داشبورد
+  if (S.page === "settings" && b.dataset.page !== "settings" && sideDirty() && !(await confirm2({ title: "تغییر ذخیره‌نشده", confirm: "رفتن بدون ذخیره", danger: true,
+    body: "<p>فرم تنظیمات ذخیره نشده است؛ با رفتن به صفحه‌ی دیگر تغییرش از بین می‌رود. «انصراف» بزنید و اول ذخیره کنید.</p>" }))) return;   // 1.59.17 (V5)
   go(b.dataset.page);
 });
 /* 1.42: منوی کناری جمع‌شونده (فقط نمادها) — برای جای بیشتر داشبوردها و نقشه‌ها؛ وضعیت در همین مرورگر می‌ماند */
@@ -333,7 +335,7 @@ document.addEventListener("click", (e) => { const g = e.target.closest("[data-go
 async function loadSettings() {
   const r = await api("get_settings");
   if (!r.ok) { toast(r.error, "error"); return; }
-  S.settings = r.settings; S.paths = r.paths; S.tplVars = r.template_vars;
+  S.settings = r.settings; S.paths = r.paths; S.tplVars = r.template_vars; S.logStatus = r.log_status || null;
   S.draft = clone(r.settings);
   applyLang((r.settings.ui && r.settings.ui.lang) || I18N.lang || "en", false);
   applyBranding(r.settings);
@@ -415,9 +417,13 @@ function draftDirty() {
   const b = draftPatch(); S.draft = saved;
   return JSON.stringify(a) !== JSON.stringify(b);
 }
+function sideDirty() {
+  return Object.values(SIDE_SAVE).some((o) => { try { return o.dirty(); } catch (e) { return false; } });
+}
 function undoDraft() {
-  if (!draftDirty()) return toast("تغییر ذخیره‌نشده‌ای نیست.", "info");
-  S.draft = clone(S.settings);
+  const side = sideDirty();       // 1.59.15 (U3): فرم‌های جدای تب امنیت هم (سرور وب، قفل خودکار)
+  if (!draftDirty() && !side) return toast("تغییر ذخیره‌نشده‌ای نیست.", "info");
+  if (S.settings) S.draft = clone(S.settings);
   if (S.page === "settings") renderSettings();
   if (S.page === "auto") renderAuto();
   toast("تغییرهای ذخیره‌نشده لغو شد", "warn");
@@ -455,6 +461,15 @@ function teTurningOff() {
   }
   return out;
 }
+const SIDE_SAVE = {};
+function regSideSave(k, o) { SIDE_SAVE[k] = o; }
+async function runSideSaves() {
+  for (const [k, o] of Object.entries(SIDE_SAVE)) {
+    let d = false; try { d = o.dirty(); } catch (e) { delete SIDE_SAVE[k]; continue; }
+    if (d && !(await o.save())) return false;
+  }
+  return true;
+}
 async function saveDraft(btn) {
   const off = S.draft && S.settings ? teTurningOff() : [];
   if (off.length && !(await confirm2({ title: "خاموش کردن بخش‌ها", confirm: "خاموش و ذخیره", danger: true,
@@ -465,6 +480,7 @@ async function saveDraft(btn) {
     if (!ok) return;
   }
   await withSpin(btn, async () => {
+    if (S.page === "settings" && !(await runSideSaves())) return;
     const r = await api("save_settings", draftPatch());
     if (!r.ok) { toast(r.error, "error"); return; }
     S.settings = r.settings; S.draft = clone(r.settings);
@@ -524,7 +540,7 @@ function connChip(name, st) {
 /* نمایش ابزارها: ابزار/بخش خاموش (تنظیمات ← عمومی، برای همه) یا پنهان در «ابزارهای من» (فقط همین کاربر) */
 const CONN_TOOL = { splunk: "splunk", abuseipdb: "abuse", fortigate: "fortigate", redmine: "redmine" };
 const FEATS = [["monitor", "مانیتورینگ"], ["term", "ترمینال و انتقال فایل"], ["offline", "ابزارهای آفلاین"], ["nettools", "ابزارهای شبکه"]];
-function hiddenTools() { return (S.settings && S.settings.ui && S.settings.ui.hidden_tools) || []; }
+function hiddenTools() { return []; }   // 1.59.15: «ابزارهای من» برداشته شد؛ پنهان‌های ذخیره‌شده‌ی قبلی بی‌اثرند (همه‌ی ابزارهای مجاز دیده می‌شوند)
 function shown(t) {
   if (hiddenTools().includes(t)) return false;
   const st = S.state || {};
@@ -637,29 +653,6 @@ function applyRole(r) {
   if (S.page === "run") renderStageForm();
   if (S.page === "auto") renderAuto();
 }
-async function myTools() {
-  const st = S.state || {}, role = st.me ? st.me.role : "admin";
-  const AX = st.access || {};
-  const avail = UTOOLS.concat(FEATS).filter(([k]) => (AX[k] || "none") !== "none").map(([k, t]) => [k, STEP_TITLE[k] || t]);
-  const hid = new Set(hiddenTools());
-  const res = await openModal({ title: "ابزارهای من",
-    body: `<p class="hint">ابزارهایی را که لازم ندارید پنهان کنید؛ فقط برای ${st.me && !st.me.single ? "حساب شما" : "همین برنامه"} اعمال می‌شود (منو، صفحه‌ی ابزارها، تب‌های تنظیمات و اتصال‌ها) و دسترسی‌ها یا کارهای خودکار را عوض نمی‌کند.</p>
-      <div class="chks">${avail.map(([k, t]) => `<label class="chk"><input type="checkbox" class="mtT" value="${k}" ${hid.has(k) ? "" : "checked"}>${esc(t)}</label>`).join("")}</div>
-      ${role === "admin" ? `<p class="hint">خاموش کردن یک ابزار برای همه: تنظیمات ← عمومی ← ابزارهای فعال برنامه.</p>` : ""}`,
-    foot: `<button class="btn ghost" data-r="0">انصراف</button><button class="btn primary" data-r="1">ذخیره</button>`,
-    onOpen: (m, close) => $$("[data-r]", m).forEach((b) => (b.onclick = () => close(b.dataset.r === "1" ? $$(".mtT", m).filter((c) => !c.checked).map((c) => c.value) : null))) });
-  if (!res) return;
-  const keep = hiddenTools().filter((k) => !avail.some(([a]) => a === k));   // پنهان‌های ابزارهایی که الان در دسترس نیستند حفظ شوند
-  const val = [...new Set(res.concat(keep))];
-  const r = await api("save_ui", "hidden_tools", val);
-  if (!r.ok) return toast(r.error, "error");
-  S.settings.ui = { ...(S.settings.ui || {}), hidden_tools: val };
-  roleSig = ""; sideSig = ""; if (S.state) { applyRole(S.state); renderSide(S.state); }
-  if (S.page === "run") renderStageForm();
-  if (S.page === "dashboard" && S.state) renderDashboard(S.state);
-  toast("ذخیره شد", "ok");
-}
-$("#btnMyTools").addEventListener("click", myTools);
 let _touchAt = 0;
 ["mousedown", "keydown", "wheel", "touchstart"].forEach((ev) => document.addEventListener(ev, () => {
   const n = Date.now(); if (n - _touchAt > 30000) { _touchAt = n; api("ui_touch"); }
@@ -2668,6 +2661,7 @@ function renderFgSettings(body, D) {
   $$("details[data-scn]", body).forEach((x) => x.addEventListener("toggle", () => { if (x.open) S.fgOpen = Number(x.dataset.scn); }));
 }
 function renderSettings() {
+  Object.keys(SIDE_SAVE).forEach((k) => delete SIDE_SAVE[k]);
   if (!S.draft) return;
   $$("#setTabs button").forEach((b) => b.classList.toggle("on", b.dataset.t === S.setTab));
   const body = $("#setBody"), D = S.draft, t = S.setTab;
@@ -2714,13 +2708,16 @@ function renderSettings() {
         <div class="row" style="gap:6px;margin:8px 0;flex-wrap:wrap"${teTree().length > 1 ? "" : " hidden"}><button class="btn sm ghost" id="teAll">همه روشن</button><button class="btn sm" id="teMonOnly" data-b="monitor" title="همه‌ی بخش‌ها جز مانیتورینگ خاموش">فقط مانیتورینگ</button>
           <button class="btn sm" id="teDevOnly" data-b="dev">فقط ارتباط با دستگاه‌ها</button><button class="btn sm" id="teSecOnly" data-b="sec">فقط امنیت</button></div>
         ${teTreeHtml(D)}
-        <p class="hint">هر کاربر هم می‌تواند ابزارهایی را که لازم ندارد فقط برای خودش پنهان کند: دکمه‌ی «ابزارهای من» پایین منو. دسترسی هر کاربر یا گروه: تنظیمات ← کاربران ← دسترسی‌ها (چیزی را متوقف نمی‌کند).</p></div>
+        <p class="hint">دسترسی هر کاربر یا گروه: تنظیمات ← کاربران ← دسترسی‌ها (چیزی را متوقف نمی‌کند).</p></div>
       <div class="form"><h3>ظاهر و برند</h3><div class="form-grid">
         ${inp("branding.app_name", "نام برنامه")}${inp("branding.subtitle", "زیرعنوان")}${inp("branding.logo_text", "حرف لوگو، وقتی تصویر نیست (حداکثر ۲ نویسه)")}
         <label class="field"><span>پوسته</span><select data-path="theme"><option value="dark" ${D.theme !== "light" ? "selected" : ""}>تیره</option><option value="light" ${D.theme === "light" ? "selected" : ""}>روشن</option></select></label>
       </div></div>
       <div class="form"><h3>پوشه‌ی داده</h3>
         ${[["data", "داده و تنظیمات"], ["runs", "فایل‌های هر اجرا"], ["logs", "لاگ برنامه"]].map(([k, l]) => `<div class="row" style="margin-bottom:8px"><span style="width:130px" class="muted">${l}</span><div class="path ltr" style="flex:1">${esc(S.paths[k])}</div>${WEB ? "" : `<button class="btn sm" data-open="${esc(S.paths[k])}"><svg><use href="#i-folder"/></svg>باز کردن</button>`}</div>`).join("")}
+        ${(() => { const L = S.logStatus; if (!L) return "";      // 1.59.13: وضعیت نوشتن لاگ (F6)
+          const t = L.mtime ? fmtDate(L.mtime) : "—", sz = L.size != null ? fmtBytes(L.size) : "—";
+          return `<p class="hint" id="logStat">لاگ: <span class="ltr">${esc(sz)}</span>، آخرین نوشتن <span class="ltr">${esc(t)}</span>${L.pending ? `، در انتظار باز شدن: ${L.pending}` : ""}${L.errors ? ` — <b class="err">خطای نوشتن لاگ: ${L.errors}</b> <span class="ltr">${esc(L.last_error || "")}</span>` : ""}</p>`; })()}
         <p class="hint">اسرار (توکن و رمز) در فایل رمزنگاری‌شده نگهداری می‌شوند؛ «تنظیمات ← امنیت».</p></div>`;
     const preset = (keep) => {
       teTree().forEach(([k, , kids]) => { setPath(D, "tools_enabled." + teKey(k), keep ? keep.includes(k) : true); kids.forEach(([c]) => setPath(D, "tools_enabled." + teKey(c), true)); });
@@ -2769,6 +2766,7 @@ function renderSettings() {
     const M = D.monitor; if (!M.quiet) M.quiet = { enabled: false, from: "23:00", to: "07:00" };
     if (M.keep_detail_days === undefined) M.keep_detail_days = 0;
     if (M.keep_hour_days === undefined) M.keep_hour_days = 0;
+    if (!M.fast) M.fast = { interval: 5, keep_s: 7, max_ports: 64 };      // 1.59.14
     const snd = (w, title) => `<div class="field"><span>${title}</span><div class="row" style="gap:6px;flex-wrap:wrap">
         <span class="tag ${M["sound_" + w] ? "info" : "mute"}">${M["sound_" + w] ? "سفارشی (" + esc(String(M["sound_" + w]).replace("custom:", "").toUpperCase()) + ")" : "پیش‌فرض"}</span>
         <button class="btn sm" data-snd-play="${w}">پخش</button><button class="btn sm" data-snd-up="${w}">انتخاب فایل…</button>
@@ -2783,7 +2781,12 @@ function renderSettings() {
       ${inp("monitor.keep_hour_days", "داده‌ی ساعتی و سابقه‌ی قطعی‌ها (روز)", { type: "num", hint: "۰ = بدون محدودیت (پیش‌فرض)؛ وگرنه دست‌کم ۳۰ روز" })}</div>
       <p class="hint">به‌طور پیش‌فرض هیچ داده‌ای پاک نمی‌شود. همه رمزشده (SNMP فشرده) در پوشه‌ی داده‌ی برنامه، فایل جدا برای هر روز یا ماه؛ نمودار فقط فایل‌های همان بازه را می‌خواند، پس حجم زیاد برنامه را کند نمی‌کند. پورت‌های خاموش SNMP ذخیره نمی‌شوند (مگر پیگیری شوند).</p>
       <div id="monStore" class="sum" style="margin-top:8px"><span class="muted">در حال خواندن حجم…</span></div></div>
-    ${isAdmin() ? `<div class="form"><h3>کارایی و محل ذخیره‌ی مانیتورینگ</h3><div class="form-grid">
+    ${isAdmin() ? `<div class="form" id="fastSetBox"><h3>پایش سریع پورت‌ها (SNMP)</h3><div class="form-grid">
+      ${inp("monitor.fast.interval", "فاصله‌ی خواندن (ثانیه)", { type: "num", hint: "۵ تا ۶۰؛ پیش‌فرض ۵" })}
+      ${inp("monitor.fast.keep_s", "نگهداری داده‌ی سریع (روز)", { type: "num", hint: "۱ تا ۳۰؛ پیش‌فرض ۷. بعد از آن تاریخچه‌ی ۱ دقیقه/ساعتی عادی دستگاه می‌ماند." })}
+      ${inp("monitor.fast.max_ports", "سقف کل پورت‌های پایش سریع", { type: "num", hint: "۱ تا ۵۰۰؛ پیش‌فرض ۶۴ (در هر دستگاه حداکثر ۸)" })}</div>
+      <p class="hint">پورت را در جزئیات دستگاه SNMP ← تب «پورت‌ها» با ستون ⚡ انتخاب کنید. فقط ترافیک و وضعیت همان پورت‌ها هر چند ثانیه با یک درخواست کوچک خوانده می‌شود؛ بقیه‌ی دستگاه همان بررسی عادی (مثلاً ۱ دقیقه) است. نمودار پورت تا ۲۴ ساعت از داده‌ی سریع رسم می‌شود (با بیشینه‌ی واقعی)؛ بازه‌ی بلندتر از تاریخچه‌ی عادی. حجم تقریبی: هر پورت حدود ۲ تا ۳ مگابایت در روز. نگهداری داده‌ی ۱ دقیقه‌ای و ساعتی همان تنظیمات بالا و «سیاست پایش» دستگاه است.</p></div>
+    <div class="form"><h3>کارایی و محل ذخیره‌ی مانیتورینگ</h3><div class="form-grid">
       <label class="field"><span>کارگرهای SNMP (فرایند جدا، هر کدام یک هسته)</span><select data-path="monitor.snmp_workers">
         ${[["auto", "خودکار (هسته‌ها منهای یک، حداکثر ۸)"], ["0", "خاموش (درون خود برنامه، یک هسته)"], ...Array.from({ length: 16 }, (_, i) => [String(i + 1), `${num(i + 1)} کارگر`])]
           .map(([v, n]) => `<option value="${v}" ${String(M.snmp_workers === undefined ? "auto" : M.snmp_workers) === v ? "selected" : ""}>${n}</option>`).join("")}</select>
@@ -2896,7 +2899,12 @@ function renderSettings() {
   }
   bindInputs(body);
 }
-$("#setTabs").addEventListener("click", (e) => { const b = e.target.closest("button[data-t]"); if (b) { S.setTab = b.dataset.t; renderSettings(); } });
+$("#setTabs").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-t]"); if (!b) return;
+  if (b.dataset.t !== S.setTab && sideDirty() && !(await confirm2({ title: "تغییر ذخیره‌نشده", confirm: "رفتن بدون ذخیره", danger: true,
+    body: "<p>فرم این تب ذخیره نشده است؛ با رفتن به تب دیگر تغییرش از بین می‌رود. «انصراف» بزنید و اول ذخیره کنید.</p>" }))) return;   // 1.59.15 (U4)
+  S.setTab = b.dataset.t; renderSettings();
+});
 $("#btnSaveSettings").addEventListener("click", (e) => saveDraft(e.currentTarget));
 $("#setBody").addEventListener("click", async (e) => {
   const up = e.target.closest("[data-unpin]");
@@ -3301,8 +3309,11 @@ function pwFields(sec, withRemember = true) {
     ${withRemember ? `<p class="hint warn">${REMEMBER_WARN}</p>` : ""}`;
 }
 function wirePwFields(root, sec) {
-  const upd = async () => {
-    const r = await api("security_check_password", LS.pw); LS.errs = r.errors || [];
+  let seq = 0;
+  const upd = async () => {      // 1.59.13: پاسخ دیرتر از تایپ بعدی، نتیجه‌ی تازه‌تر را بازنویسی نکند
+    const my = ++seq, pw = LS.pw;
+    const r = await api("security_check_password", pw); if (my !== seq) return;
+    LS.errs = r.errors || [];
     $("#lsRules", root).innerHTML = pwRulesHtml(LS.errs, LS.pw, sec.strong_policy);
   };
   $("#lsPw", root).oninput = (e) => { LS.pw = e.target.value; upd(); };
@@ -3320,10 +3331,21 @@ function wirePwFields(root, sec) {
   const rem = $("#lsRemember", root); if (rem) rem.onchange = (e) => (LS.remember = e.target.checked);
   upd();
 }
+async function pwFresh(root) {
+  // 1.59.13: کلیک «ادامه» بلافاصله بعد از تایپ: مقدار را از خود فیلدها بخوان و قانون رمز را همین حالا بسنج
+  // (قبلاً نتیجه‌ی بررسی قبلی هنوز نرسیده بود و بار اول با پیام «رمز شرایط لازم را ندارد» برمی‌گشت)
+  const a = $("#lsPw", root), b = $("#lsPw2", root);
+  if (a) LS.pw = a.value;
+  if (b) LS.pw2 = b.value;
+  const r = await api("security_check_password", LS.pw); LS.errs = r.errors || [];
+}
 function pwValid(sec) {
   if (LS.pw !== LS.pw2) { toast("رمز و تکرار آن یکسان نیستند", "error"); return false; }
   if (!LS.pw || (sec.strong_policy && LS.errs.length)) { toast("رمز شرایط لازم را ندارد", "error"); return false; }
   return true;
+}
+function setBehindInert(on) {
+  for (const el of $$("aside.side, main.main")) { if (on) { el.setAttribute("inert", ""); el.setAttribute("aria-hidden", "true"); } else { el.removeAttribute("inert"); el.removeAttribute("aria-hidden"); } }
 }
 function renderLock(sec) {
   const scr = $("#lockScreen");
@@ -3333,6 +3355,7 @@ function renderLock(sec) {
   const open = sec && sec.unlocked && !sec.ui_locked;
   const needLogin = sec && sec.users_enabled && sec.unlocked && !sec.ui_locked && S.state && !S.state.me;
   if (sec && open && !needLogin) recoveryNag();
+  setBehindInert(!!(sec && !(open && !needLogin)));      // 1.59.19: پشت صفحه‌ی قفل نه فوکوس نه کلیک
   if (!sec || (open && !needLogin)) { if (!scr.hidden) { scr.hidden = true; LS.sig = ""; loadSettings().then(() => { if (S.page === "settings") renderSettings(); }); } return; }
   const sig = JSON.stringify([sec.initialized, sec.mode, sec.unlocked, sec.ui_locked, sec.unsupported, sec.users_enabled, I18N.lang]);
   if (!scr.hidden && sig === LS.sig) return;
@@ -3353,7 +3376,7 @@ function renderLock(sec) {
     };
     $$(".mode-card", card).forEach((x) => (x.onclick = () => { LS.mode = x.dataset.m; body(); }));
     $("#lsGo", card).onclick = (e) => withSpin(e.currentTarget, async () => {
-      if (LS.mode === "password" && !pwValid(sec)) return;
+      if (LS.mode === "password") { await pwFresh(card); if (!pwValid(sec)) return; }
       const r = await api("security_setup", LS.mode, LS.mode === "password" ? LS.pw : "", LS.remember);
       if (!r.ok) return toast(r.error, "error");
       const used = LS.pw; LS.pw = LS.pw2 = ""; toast("تنظیم امنیت انجام شد", "ok"); await refreshState();
@@ -3464,7 +3487,12 @@ function renderSecurityTab(body) {
   $$(".mode-card", body).forEach((x) => (x.onclick = () => { LS.mode = x.dataset.m; draw(); }));
   draw();
   const sa = $("#secAutoSave", body);
-  if (sa) sa.onclick = async () => { const r = await api("security_auto_lock", Number($("#secAuto", body).value || 0)); toast(r.ok ? "ذخیره شد" : r.error, r.ok ? "ok" : "error"); refreshState(); };
+  const autoSave = async () => { const r = await api("security_auto_lock", Number($("#secAuto", body).value || 0)); toast(r.ok ? "ذخیره شد" : r.error, r.ok ? "ok" : "error"); refreshState(); return !!r.ok; };
+  if (sa) {
+    sa.onclick = autoSave;
+    const a0 = Number($("#secAuto", body).value || 0);
+    regSideSave("secAuto", { dirty: () => Number($("#secAuto", body).value || 0) !== a0, save: autoSave });
+  }
   $$("[data-goset]", body).forEach((b) => (b.onclick = () => { S.setTab = b.dataset.goset; renderSettings(); }));
   $("#secStrong", body).onchange = async (e) => { const r = await api("security_policy", e.target.checked); toast(r.ok ? "ذخیره شد" : r.error, r.ok ? "ok" : "error"); refreshState(); };
   const rem = $("#secRemember", body);
@@ -3487,7 +3515,7 @@ function renderSecurityTab(body) {
     const r = await api("security_lock", true); if (!r.ok) return toast(r.error, "error"); refreshState();
   };
   $("#secApply", body).onclick = (e) => withSpin(e.currentTarget, async () => {
-    if (LS.mode === "password" && !pwValid(sec)) return;
+    if (LS.mode === "password") { await pwFresh(body); if (!pwValid(sec)) return; }
     const ok = await confirm2({ title: "تغییر حالت امنیتی", confirm: "اعمال", body: `<p>حالت به «${MODE_INFO[LS.mode][0]}» تغییر می‌کند و همه‌ی اسرار دوباره رمز می‌شوند.</p>` });
     if (!ok) return;
     const r = await api("security_change", LS.mode, LS.pw, LS.remember, ($("#secCur", body) || {}).value || "");
@@ -3572,10 +3600,10 @@ function drawServerCfg(box, c) {
   box.innerHTML = `<h3>سرور وب</h3><div class="form-grid">
       <label class="field"><span>پورت HTTPS</span><input type="number" min="1" max="65535" id="scPort" value="${esc(c.port)}"></label>
       <label class="field"><span>آدرس bind (0.0.0.0 = همه‌ی کارت‌های شبکه)</span><input type="text" class="ltr" id="scBind" value="${esc(c.bind || "0.0.0.0")}"></label>
-      <label class="field"><span>پایان نشست بعد از بی‌کاری (دقیقه)</span><input type="number" min="1" max="1440" id="scIdle" value="${esc(c.session_timeout_minutes)}"></label>
+      <label class="field"><span>پایان نشست بعد از بی‌کاری (دقیقه؛ حداکثر ۱۴۴۰). برای نمایشگر دیواری: حساب «فقط‌خواندنی» با تیک «نمایشگر دیواری (NOC)»</span><input type="number" min="1" max="1440" id="scIdle" value="${esc(c.session_timeout_minutes)}"></label>
       <label class="field"><span>حداکثر عمر نشست کاربران AD (ساعت، ۰ = بدون سقف)</span><input type="number" min="0" max="168" id="scAdH" value="${esc(c.ad_session_hours ?? 12)}"></label>
       <label class="field"><span>قفل پس از چند ورود ناموفق (۰ = خاموش)</span><input type="number" min="0" max="50" id="scTh" value="${esc(c.lockout_threshold)}"></label>
-      <label class="field"><span>مدت قفل (دقیقه)</span><input type="number" min="1" max="1440" id="scLm" value="${esc(c.lockout_minutes)}"></label>
+      <label class="field"><span>مدت مسدود شدن بعد از ورود ناموفق (دقیقه)</span><input type="number" min="1" max="1440" id="scLm" value="${esc(c.lockout_minutes)}"></label>
       <label class="field"><span>حداکثر اتصال هم‌زمان (کل)</span><input type="number" min="10" max="5000" id="scMx" value="${esc(c.max_connections || 200)}"></label>
       <label class="field"><span>حداکثر اتصال هم‌زمان هر IP</span><input type="number" min="4" max="1000" id="scMxIp" value="${esc(c.max_connections_per_ip || 40)}"></label>
       <label class="field wide"><span>شبکه‌های مجاز (هر خط یک IP یا رنج؛ خالی = همه). خود سیستم سرور همیشه مجاز است.</span>
@@ -3598,17 +3626,23 @@ function drawServerCfg(box, c) {
     <div class="sec"><h3>نشست‌های فعال</h3><div class="table-wrap inner"><table class="grid"><thead><tr><th class="nosort">کاربر</th><th class="nosort">نقش</th><th class="nosort">IP</th><th class="nosort">ورود</th><th class="nosort">آخرین فعالیت</th><th class="nosort"></th></tr></thead><tbody>
       ${(c.sessions || []).map((x) => `<tr><td class="ltr">${esc(x.username)}${x.username === me ? ` <span class="tag info">شما</span>` : ""}</td><td>${esc(ROLE_FA[x.role] || x.role)}</td><td class="ltr">${esc(x.ip)}</td>
         <td class="ltr">${fmtDate(x.since)}</td><td class="ltr">${fmtDate(x.seen)}</td><td><button class="btn sm danger-ghost" data-kill="${esc(x.id)}">بستن</button></td></tr>`).join("") || `<tr><td colspan="6"><div class="empty">نشستی نیست.</div></td></tr>`}</tbody></table></div></div>`;
-  $("#scSave", box).onclick = (e) => withSpin(e.currentTarget, async () => {
-    const r = await api("server_save", { port: Number($("#scPort", box).value), bind: $("#scBind", box).value.trim(), session_timeout_minutes: Number($("#scIdle", box).value),
-      ad_session_hours: Number($("#scAdH", box).value), lockout_threshold: Number($("#scTh", box).value), lockout_minutes: Number($("#scLm", box).value),
-      max_connections: Number($("#scMx", box).value), max_connections_per_ip: Number($("#scMxIp", box).value),
-      allowed_networks: $("#scNets", box).value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean),
-      allowed_hosts: $("#scHosts", box).value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) });
-    if (!r.ok) return toast(r.error, "error");
+  const collect = () => ({ port: Number($("#scPort", box).value), bind: $("#scBind", box).value.trim(), session_timeout_minutes: Number($("#scIdle", box).value),
+    ad_session_hours: Number($("#scAdH", box).value), lockout_threshold: Number($("#scTh", box).value), lockout_minutes: Number($("#scLm", box).value),
+    max_connections: Number($("#scMx", box).value), max_connections_per_ip: Number($("#scMxIp", box).value),
+    allowed_networks: $("#scNets", box).value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean),
+    allowed_hosts: $("#scHosts", box).value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) });
+  const base = JSON.stringify(collect());
+  const save = async () => {
+    const r = await api("server_save", collect());
+    if (!r.ok) { toast(r.error, "error"); return false; }
     (r.warnings || []).forEach((w) => toast(w, "warn"));
     toast(r.restart ? "ذخیره شد؛ پورت/bind بعد از اجرای دوباره‌ی سرور اعمال می‌شود" : "ذخیره شد", "ok"); drawServerCfg(box, r.server);
     if (r.server.winfw && !r.server.winfw.synced) toast("فایروال ویندوز با این تنظیمات هم‌خوان نیست؛ روی خود ویندوز سرور «به‌روزرسانی فایروال ویندوز» را بزنید.", "warn");
-  });
+    return true;
+  };
+  // دکمه‌ی بالای صفحه («ذخیره‌ی تنظیمات») هم باید این فرم را ذخیره کند
+  regSideSave("srv", { dirty: () => JSON.stringify(collect()) !== base, save });
+  $("#scSave", box).onclick = (e) => withSpin(e.currentTarget, save);
   $("#scCertUp", box).onclick = () => certUpload(box);
   if ($("#scCertSelf", box)) $("#scCertSelf", box).onclick = async () => {
     if (!(await confirm2({ title: "برگشت به گواهی خودساخته", body: "<p>یک گواهی self-signed تازه ساخته و جایگزین می‌شود؛ گواهی فعلی پشتیبان گرفته می‌شود. مرورگرها دوباره هشدار می‌دهند.</p>", confirm: "جایگزین کن" }))) return;
@@ -3721,9 +3755,10 @@ async function adRender(body) {
     $("#adOut", box).innerHTML = x.good ? `<div class="sum" style="margin-top:8px"><b style="color:var(--ok)">موفق — نقش: ${esc((ROLE_FA || {})[x.role] || x.role)}</b><ul>${x.steps.map((t) => `<li class="bidi">${esc(t)}</li>`).join("")}</ul></div>`
       : `<div class="sum" style="margin-top:8px;color:var(--err)">${esc(x.error)}</div>`;
   });
-  $("#adSave", box).onclick = (e) => withSpin(e.currentTarget, async () => {
-    const x = await api("server_ad_save", collect()); if (!x.ok) return toast(x.error, "error"); toast("ذخیره شد", "ok");
-  });
+  const adBase = JSON.stringify(collect());
+  const adSave = async () => { const x = await api("server_ad_save", collect()); if (!x.ok) { toast(x.error, "error"); return false; } toast("ذخیره شد", "ok"); return true; };
+  regSideSave("ad", { dirty: () => box.isConnected && JSON.stringify(collect()) !== adBase, save: adSave });      // 1.59.18 (M3)
+  $("#adSave", box).onclick = (e) => withSpin(e.currentTarget, adSave);
   ub.innerHTML = `<h3>باز شدن خودکار پس از ری‌استارت</h3>
     <p class="hint">بدون این گزینه، بعد از روشن شدن دوباره‌ی سرور همه‌ی داده‌ها قفل‌اند تا یک کاربر محلی وارد شود: مانیتورینگ، کارهای زمان‌بندی‌شده و ورود کاربران AD تا آن موقع کار نمی‌کنند.
       با روشن کردن، کلید اصلی با DPAPI ویندوز (حوزه‌ی همین سیستم، لازم برای اجرای خودکار بدون ذخیره‌ی رمز ویندوز) روی دیسک می‌ماند: هر کس کنترل ویندوز سرور (حساب سرویس یا ادمین ویندوز) را داشته باشد می‌تواند داده‌ها را باز کند.

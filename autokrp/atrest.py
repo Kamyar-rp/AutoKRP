@@ -479,6 +479,19 @@ class EncryptedLogHandler(RotatingFileHandler):
                 except OSError:
                     self.stream = None
 
+    def handleError(self, record):
+        """1.59.13 (F6): نوشتن لاگ شکست خورد ← بی‌صدا نماند. شمارش + یک خط ساده (بدون متن رکورد) در log_errors.txt."""
+        import sys
+        global _WRITE_ERRORS, _LAST_ERROR
+        e = sys.exc_info()[1]
+        _WRITE_ERRORS += 1
+        _LAST_ERROR = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(e).__name__}: {str(e)[:200]}"
+        try:
+            with open(Path(self.baseFilename).with_name("log_errors.txt"), "a", encoding="utf-8") as f:
+                f.write(_LAST_ERROR + "\n")
+        except OSError:
+            pass
+
     def emit(self, record):
         if not has_key():
             with _lock:
@@ -486,6 +499,24 @@ class EncryptedLogHandler(RotatingFileHandler):
                     _PENDING.append(record)
             return
         super().emit(record)
+
+
+_WRITE_ERRORS = 0
+_LAST_ERROR = ""
+
+
+def log_status():
+    """1.59.13: وضعیت نوشتن لاگ برای ادمین (تنظیمات ← مسیرها): فایل، اندازه، آخرین نوشتن، خطاها، در انتظار کلید."""
+    out = {"errors": _WRITE_ERRORS, "last_error": _LAST_ERROR, "pending": len(_PENDING)}
+    if _HANDLERS:
+        f = Path(_HANDLERS[0].baseFilename)
+        out["file"] = str(f)
+        try:
+            st = f.stat()
+            out.update(size=st.st_size, mtime=st.st_mtime)
+        except OSError:
+            out.update(size=None, mtime=None)
+    return out
 
 
 def flush_pending_logs():

@@ -126,6 +126,9 @@ def _safe(fn):
             self._auto_lock_check(name)
         if v is not None and not srv and v.ui_locked and name not in UI_LOCK_ALLOW:
             return {"ok": False, "error": "برنامه قفل است.", "locked": True}
+        # 1.59.19: «قفل کامل» (کلید از حافظه پاک است) هم باید همان فهرست مجاز را داشته باشد، نه فقط «قفل رابط»
+        if v is not None and not srv and name not in UI_LOCK_ALLOW and v.initialized() and not v.unlocked():
+            return {"ok": False, "error": "برنامه قفل است.", "locked": True}
         user = self._current_user()
         if srv and user is None:   # حالت سرور: هر فراخوانی باید از نشست یک کاربر باشد
             return {"ok": False, "error": "ابتدا وارد شوید.", "locked": True}
@@ -1038,13 +1041,18 @@ class Api:
         from . import serverauth
         c, out = dict(cfg or {}), {}
 
+        NAMES = {"session_timeout_minutes": "پایان نشست بعد از بی‌کاری (دقیقه)", "ad_session_hours": "حداکثر عمر نشست کاربران AD (ساعت)",
+                 "lockout_threshold": "قفل پس از چند ورود ناموفق", "lockout_minutes": "مدت مسدود شدن بعد از ورود ناموفق (دقیقه)",
+                 "port": "پورت HTTPS", "max_connections": "حداکثر اتصال هم‌زمان (کل)", "max_connections_per_ip": "حداکثر اتصال هم‌زمان هر IP"}
+
         def num(k, lo, hi):
+            n = NAMES.get(k, k)       # 1.59.15 (U5): نام فیلد همان برچسب رابط، نه کلید فنی
             try:
                 v = int(c[k])
             except (TypeError, ValueError):
-                raise ConnectorError(f"مقدار «{k}» باید عدد باشد.")
+                raise ConnectorError(f"مقدار «{n}» باید عدد باشد.")
             if not lo <= v <= hi:
-                raise ConnectorError(f"مقدار «{k}» باید بین {lo} و {hi} باشد.")
+                raise ConnectorError(f"مقدار «{n}» باید بین {lo} و {hi} باشد.")
             return v
         if "session_timeout_minutes" in c:
             out["session_timeout_minutes"] = num("session_timeout_minutes", 1, 1440)
@@ -1879,6 +1887,7 @@ class Api:
         return {"settings": pub, "paths": {"data": str(paths.data_dir()),
                                            "logs": str(paths.logs_dir()),
                                            "runs": str(paths.runs_dir())},
+                "log_status": atrest.log_status(),
                 "template_vars": rm.TEMPLATE_VARS}
 
     @staticmethod
@@ -2181,6 +2190,21 @@ class Api:
                         has = False
                     if not has:
                         raise ConnectorError("برای ذخیره‌ی داده‌ی مانیتورینگ در پایگاه داده، اول پایگاه داده‌ی برنامه را MySQL یا PostgreSQL کنید (تنظیمات ← پایگاه داده).")
+            if "fast" in mo:                      # 1.59.14
+                from .snmp import FAST_LIMITS
+                f = mo["fast"] if isinstance(mo["fast"], dict) else {}
+                names = {"interval": "فاصله‌ی پایش سریع (ثانیه)", "keep_s": "نگهداری داده‌ی ۵ ثانیه‌ای (روز)",
+                         "max_ports": "سقف کل پورت‌های پایش سریع"}
+                out = {}
+                for k, (lo, hi) in FAST_LIMITS.items():
+                    try:
+                        v = int(f.get(k))
+                        if not lo <= v <= hi:
+                            raise ValueError
+                    except (TypeError, ValueError):
+                        raise ConnectorError(f"«{names[k]}» باید {lo} تا {hi} باشد.") from None
+                    out[k] = v
+                mo["fast"] = out
             for k, lo in (("keep_detail_days", 7), ("keep_hour_days", 30)):
                 if k in mo:
                     try:
@@ -3203,6 +3227,31 @@ class Api:
             x = res["conn"]
             self._store.add_history("transfer", x["title"], "ok", f"اتصال {x['proto'].upper()} به {x['host']}:{x['port']}"
                                     + (f" (موقت، یوزر {c['username']})" if adhoc else ""))
+        return res
+
+    @_safe
+    def xfer_from_term(self, sid):
+        """1.59.14: دکمه‌ی «انتقال فایل» ترمینال: SFTP روی همان اتصال SSH (همان یوزر و دستگاه، بدون رمز دوباره)."""
+        if not self._vault.unlocked():
+            raise VaultError("برنامه قفل است.")
+        from .term import TermError
+        try:
+            s = self._term._get(str(sid), self._uname())
+        except TermError as e:
+            raise ConnectorError(str(e)) from None
+        if s.closed:
+            raise ConnectorError("این ترمینال بسته شده است.")
+        if s.proto != "ssh" or getattr(s.t, "client", None) is None:
+            raise ConnectorError("انتقال فایل فقط روی ترمینال SSH است (نه Telnet یا کابل کنسول).")
+        user = ""
+        try:
+            user = s.t.client.get_transport().get_username() or ""
+        except Exception:  # noqa — فقط نمایش
+            pass
+        res = self._xc(self._xfer.attach, self._uname(), s.t.client, s.title, s.host, s.port, user)
+        x = res["conn"]
+        self._store.add_history("transfer", x["title"], "ok", f"انتقال فایل SFTP روی ترمینال باز {x['host']}:{x['port']}"
+                                + (f" (یوزر {user})" if user else ""))
         return res
 
     @_safe
@@ -5384,19 +5433,22 @@ class Api:
         return {"rows": rows[:n], "more": len(rows) > n}
 
     @_safe
-    def mon_snmp_live(self, tid, have=0, with_ifs=True):
+    def mon_snmp_live(self, tid, have=0, with_ifs=True, hf=0):
         """داده‌ی زنده‌ی یک هدف SNMP (poll سبک: اگر از have تغییری نیست فقط same برمی‌گردد)."""
         t = self._mon_get(tid)
         lv = self._mon.snmp.live.get(t["id"])
         if not lv:
             return {"none": True}
-        if have and float(have) == lv["t"]:
-            return {"same": True, "t": lv["t"]}
+        if have and float(have) == lv["t"] and float(hf or 0) == float(lv.get("ft") or 0):   # 1.59.15: داده‌ی پایش سریع هم «تازه» حساب می‌شود
+            return {"same": True, "t": lv["t"], "ft": lv.get("ft") or 0}
         out = {k: v for k, v in lv.items() if k != "ifs"}
         if with_ifs:            # «پیگیری» از تنظیمات فعلی (تغییر از جدول، پیش از خواندن بعدی هم دیده شود)
-            from .snmp import load_cfg
-            w = set(load_cfg(t)["watch"])
-            out["ifs"] = [{**x, "watch": x["name"] in w} for x in lv["ifs"]]
+            from .snmp import FAST_PER_DEVICE, load_cfg
+            c = load_cfg(t)
+            w, fp = set(c["watch"]), set(c.get("fast_ports") or [])
+            out["ifs"] = [{**x, "watch": x["name"] in w, "fastp": x["name"] in fp} for x in lv["ifs"]]
+            out["fast"] = {**(self._mon.snmp.fast.status(t["id"]) or {}), "n": len(fp), "max": FAST_PER_DEVICE,
+                           "interval": self._mon.snmp.fast.cfg()["interval"]}
         out["if_count"] = len(lv["ifs"])
         return out
 
@@ -5407,8 +5459,9 @@ class Api:
         e = self._mon.targets().get(t["id"]) or t
         keep = self._mon.keep_for(e)[0]
         res = ((e.get("_cfg") or {}).get("res")) or 300
+        fast = (e.get("_cfg") or {}).get("fast_ports") or []
         try:
-            return self._mon.snmp.series(t["id"], rng if isinstance(rng, dict) else str(rng), keys, keep, res)
+            return self._mon.snmp.series(t["id"], rng if isinstance(rng, dict) else str(rng), keys, keep, res, fast)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
 
@@ -5473,6 +5526,39 @@ class Api:
         self._mon.reload()
         self._store.add_history("monitor", t["name"], "ok", f"پیگیری پورت: {'، '.join(str(x) for x in names[:10])}" if on else f"پایان پیگیری پورت: {'، '.join(str(x) for x in names[:10])}", owner=t.get("owner") or "")
         return {"watch": w}
+
+    @_safe
+    def mon_snmp_fast(self, tid, names, on):
+        """1.59.14: پایش سریع (۵ ثانیه‌ای) پورت از جدول پورت‌ها."""
+        from .snmp import FAST_PER_DEVICE, fast_cfg, load_cfg
+        t = self._mon_get(tid, edit=True)
+        if t.get("kind") != "snmp":
+            raise ConnectorError("پایش سریع فقط برای هدف SNMP است.")
+        cfg = load_cfg(t)
+        f = list(cfg.get("fast_ports") or [])
+        names = [str(x)[:80] for x in (names or []) if str(x or "").strip()][:FAST_PER_DEVICE]
+        for n in names:
+            if on and n not in f:
+                f.append(n)
+            elif not on and n in f:
+                f.remove(n)
+        if len(f) > FAST_PER_DEVICE:
+            raise ConnectorError(f"حداکثر {FAST_PER_DEVICE} پورت پایش سریع در هر دستگاه.")
+        if on:
+            mx = fast_cfg(self._settings.get("monitor"))["max_ports"]
+            others = sum(len(load_cfg(x).get("fast_ports") or []) for x in self._store.mon_targets()
+                         if x.get("kind") == "snmp" and x["id"] != t["id"])
+            if others + len(f) > mx:
+                raise ConnectorError(f"سقف کل پورت‌های پایش سریع ({mx}) پر است؛ در تنظیمات ← مانیتورینگ بیشترش کنید.")
+        cfg["fast_ports"] = f
+        t["snmp"] = json.dumps(cfg, ensure_ascii=False)
+        self._store.mon_save(t)
+        self._mon.reload()
+        iv = fast_cfg(self._settings.get("monitor"))["interval"]
+        self._store.add_history("monitor", t["name"], "ok",
+                                (f"پایش سریع ({iv} ثانیه) پورت: " if on else "پایان پایش سریع پورت: ") + "، ".join(names[:10]),
+                                owner=t.get("owner") or "")
+        return {"fast_ports": f, "max": FAST_PER_DEVICE, "interval": iv}
 
     # ------------------------------------------------------------ مدیریت دارایی (1.21)
     # هر تغییرِ پیدا شده با اسکن فقط پیشنهاد است و ادمین تأیید می‌کند؛ تغییر دستی اپراتور هم پیشنهاد است.

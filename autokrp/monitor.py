@@ -613,6 +613,10 @@ class Monitor:
                             self._snmp_submit(t)
                         else:
                             self._pool.submit(self._run, dict(t))
+                try:
+                    self.snmp.fast.tick(self.targets(), self.state, now)     # 1.59.14: پورت‌های پایش سریع
+                except Exception:
+                    log.exception("snmp fast tick")
                 self._events_tick()
                 self._flush()
                 self.snmp.flush(True)

@@ -33,6 +33,7 @@ DAY_CAP = 500_000               # حداکثر رکورد ذخیره‌شده ا
 TCP_MAX, TCP_PER_IP = 200, 20   # اتصال هم‌زمان Syslog/TCP
 SCAN_CAP = 2_000_000            # حداکثر خطی که یک جستجو می‌خواند
 ALERT_GAP = 300
+ALERT_BURST = 20          # 1.59.19: حداکثر هشدار هر دستگاه در ALERT_GAP ثانیه (پیام‌هایی که فقط در نام کاربر/IP فرق دارند سیل نسازند)
 TRAP_OID = "1.3.6.1.6.3.1.1.4.1.0"
 UPTIME_OID = "1.3.6.1.2.1.1.3.0"
 GENERIC = ["coldStart", "warmStart", "linkDown", "linkUp", "authenticationFailure", "egpNeighborLoss"]
@@ -110,6 +111,8 @@ def clean_cfg(c):
             re.compile(pat, re.I)
         except re.error as e:
             raise EventsError(f"الگوی نامعتبر «{pat[:40]}»: {e}") from None
+        if redos_risk(pat):                      # 1.59.18 (M4): تکرار تو در تو ← پس‌روی نمایی (گیرنده قفل می‌شد)
+            raise EventsError(f"الگوی «{pat[:40]}» تکرار تو در تو دارد (مثل (a+)+) و ممکن است گیرنده را کند کند؛ ساده‌اش کنید.")
         rules.append({"match": pat, "level": lv})
     c["rules"] = rules[:100]
     try:
@@ -122,6 +125,189 @@ def clean_cfg(c):
 
 
 # ---------------------------------------------------------------------------- Syslog
+try:                                                     # 3.11+: re._parser؛ قبلی: sre_parse
+    from re import _parser as _sp, _constants as _sc
+except ImportError:                                      # pragma: no cover
+    import sre_parse as _sp, sre_constants as _sc
+_UNI = frozenset(chr(i) for i in range(256)) | frozenset(chr(i) for i in (0x627, 0x628, 0x660, 0x661, 0x662, 0x663))
+_BIG = 40            # تکرار «بی‌پایان» = حداکثر ≥ این مقدار
+
+
+def _cat_set(cat):
+    n = str(cat)
+    base = {"DIGIT": str.isdigit, "SPACE": str.isspace, "WORD": lambda c: c.isalnum() or c == "_"}
+    for k, f in base.items():
+        if n.endswith("NOT_" + k):
+            return frozenset(c for c in _UNI if not f(c))
+        if n.endswith("_" + k) or n.endswith("CATEGORY_" + k):
+            return frozenset(c for c in _UNI if f(c))
+    return _UNI
+
+
+def _node_set(op, av, ic):
+    """مجموعه‌ی نویسه‌هایی که یک گره‌ی تک‌نویسه‌ای می‌پذیرد."""
+    if op == _sc.LITERAL:
+        r = {chr(av)}
+    elif op == _sc.NOT_LITERAL:
+        r = set(_UNI) - {chr(av)}
+    elif op == _sc.ANY:
+        r = set(_UNI) - {"\n"}
+    elif op == _sc.IN:
+        neg, r = False, set()
+        for o2, a2 in av:
+            if o2 == _sc.NEGATE:
+                neg = True
+            elif o2 == _sc.LITERAL:
+                r.add(chr(a2))
+            elif o2 == _sc.RANGE:
+                r |= {chr(i) for i in range(a2[0], min(a2[1], 0x10ffff) + 1) if i < 600 or a2[1] - a2[0] < 600} if a2[1] - a2[0] < 70000 else set(_UNI)
+            elif o2 == _sc.CATEGORY:
+                r |= _cat_set(a2)
+        r = (set(_UNI) - r) if neg else r
+    else:
+        r = set(_UNI)
+    if ic:
+        r |= {c.swapcase() for c in r}
+    return frozenset(r)
+
+
+def _first(seq, ic):
+    """(مجموعه‌ی نویسه‌ی اول, تهی‌پذیر؟) برای دنباله‌ی گره‌ها."""
+    out = set()
+    for op, av in seq:
+        if op in (_sc.LITERAL, _sc.NOT_LITERAL, _sc.ANY, _sc.IN):
+            return frozenset(out | _node_set(op, av, ic)), False
+        if op == _sc.SUBPATTERN:
+            f, nl = _first(av[-1], ic)
+            out |= f
+            if not nl:
+                return frozenset(out), False
+        elif op in (_sc.MAX_REPEAT, _sc.MIN_REPEAT):
+            f, nl = _first(av[2], ic)
+            out |= f
+            if av[0] > 0 and not nl:
+                return frozenset(out), False
+        elif op == _sc.BRANCH:
+            nl_any = False
+            for b in av[1]:
+                f, nl = _first(b, ic)
+                out |= f
+                nl_any = nl_any or nl
+            if not nl_any:
+                return frozenset(out), False
+        elif op in (_sc.AT, _sc.ASSERT, _sc.ASSERT_NOT, _sc.GROUPREF):
+            continue
+        else:
+            out |= _UNI
+    return frozenset(out), True
+
+
+def _tail_unbounded(seq, ic):
+    """اگر دنباله به یک تکرار بی‌پایان ختم شود (حتی از میان گروه/گزینه)، مجموعه‌ی نویسه‌ی آن؛ وگرنه None."""
+    for op, av in reversed(list(seq)):
+        if op in (_sc.MAX_REPEAT, _sc.MIN_REPEAT):
+            if av[1] >= _BIG:
+                f, _ = _first(av[2], ic)
+                return f
+            t = _tail_unbounded(av[2], ic)
+            if t is not None:
+                return t
+            if av[0] > 0:
+                return None
+        elif op == _sc.SUBPATTERN:
+            t = _tail_unbounded(av[-1], ic)
+            if t is not None:
+                return t
+            _f, nl = _first(av[-1], ic)
+            if not nl:
+                return None
+        elif op == _sc.BRANCH:
+            u = set()
+            for b in av[1]:
+                t = _tail_unbounded(b, ic)
+                if t is not None:
+                    u |= t
+            if u:
+                return frozenset(u)
+            return None
+        elif op in (_sc.AT, _sc.ASSERT, _sc.ASSERT_NOT):
+            continue
+        else:
+            return None
+    return None
+
+
+def _branches_overlap(seq, ic):
+    """گزینه‌هایی (a|a)، (a|ab) که نویسه‌ی اول مشترک دارند، در هر جای دنباله."""
+    for op, av in seq:
+        if op == _sc.BRANCH:
+            if sum(1 for b in av[1] if _first(b, ic)[1]) >= 2:      # دو گزینه‌ی تهی‌پذیر (مثل (a|a) که sre آن را a(|) می‌کند)
+                return True
+            sets = [_first(b, ic)[0] for b in av[1]]
+            for i in range(len(sets)):
+                for j in range(i + 1, len(sets)):
+                    if sets[i] & sets[j]:
+                        return True
+            if any(_branches_overlap(b, ic) for b in av[1]):
+                return True
+        elif op == _sc.SUBPATTERN:
+            if _branches_overlap(av[-1], ic):
+                return True
+        elif op in (_sc.MAX_REPEAT, _sc.MIN_REPEAT):
+            if _branches_overlap(av[2], ic):
+                return True
+    return False
+
+
+def _adjacent_overlap(seq, ic):
+    """x+ یا .* که بلافاصله بعدش چیزی با همان نویسه‌ها می‌آید ((.*a)  (x+x+)): در حلقه‌ی بی‌پایان نمایی می‌شود."""
+    seq = list(seq)
+    for i, (op, av) in enumerate(seq):
+        if op in (_sc.MAX_REPEAT, _sc.MIN_REPEAT) and av[1] >= _BIG and i + 1 < len(seq):
+            mine, _ = _first(av[2], ic)
+            nxt, _ = _first(seq[i + 1:], ic)
+            if mine & nxt:
+                return True
+        if op == _sc.SUBPATTERN and _adjacent_overlap(av[-1], ic):
+            return True
+    return False
+
+
+def _walk_redos(seq, ic):
+    for op, av in seq:
+        if op in (_sc.MAX_REPEAT, _sc.MIN_REPEAT):
+            body = av[2]
+            if av[1] >= _BIG:                             # حلقه‌ی بی‌پایان
+                first, _nl = _first(body, ic)
+                tail = _tail_unbounded(body, ic)
+                if tail is not None and (tail & first):   # (a+)+  (\s*\w+\s*)+
+                    return True
+                if _branches_overlap(body, ic):           # (a|a)+
+                    return True
+                if _adjacent_overlap(body, ic):           # (.*a)+  (x+x+)+
+                    return True
+            if _walk_redos(body, ic):
+                return True
+        elif op == _sc.SUBPATTERN:
+            if _walk_redos(av[-1], ic):
+                return True
+        elif op == _sc.BRANCH:
+            if any(_walk_redos(b, ic) for b in av[1]):
+                return True
+    return False
+
+
+def redos_risk(pat, flags=re.I):
+    """1.59.19: بررسی ساختاری الگو (نه شکل ظاهری): تکرار بی‌پایانی که بدنه‌اش دوباره با همان نویسه‌ها شروع می‌شود
+    یا گزینه‌های هم‌پوشان دارد (پس‌روی نمایی). الگوهای معمولی مثل (\\d{1,3}\\.){3} یا (port \\d+, )*down امن می‌مانند."""
+    try:
+        tree = _sp.parse(pat, flags)
+    except re.error:
+        return False
+    return _walk_redos(list(tree), bool(flags & re.I))
+
+
+TEXT_MAX = 1000                                         # حداکثر طول متنِ بررسی‌شده با قاعده‌های کاربر
 PRI_RE = re.compile(r"^<(\d{1,3})>")
 R5424 = re.compile(r"^1 (\S+) (\S+) (\S+) (\S+) (\S+) (-|(?:\[(?:[^\]\\]|\\.)*\])+)\s?(.*)$", re.S)
 R3164 = re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+(\S+)\s+(.*)$", re.S)
@@ -376,9 +562,13 @@ class DevEvents:
         self._wlock = threading.Lock()     # نوشتن هم‌زمان چند ترد (UDP/TCP) در یک فایل روزانه
         self._qlock = threading.Lock()     # یک جستجوی سنگین در هر لحظه
         self._last_alert = {}
+        self._supp = {}                     # (هدف، کلید) ← تعداد هشدار سرکوب‌شده
+        self._burst = {}                    # هدف ← [زمان شروع پنجره، تعداد هشدار، تعداد سرکوب‌شده]
+        self._up, self._failed = set(), {}
         self._src_map, self._src_at = {}, 0
         self.stats = {"trap": 0, "syslog": 0, "dropped_unknown": 0, "dropped_rate": 0, "dropped_auth": 0, "errors": 0, "started": None}
         self.status = {"trap": "off", "syslog": "off"}
+        self._listen_txt = {}
         self.recent = deque(maxlen=50)
 
     def cfg(self):
@@ -388,12 +578,76 @@ class DevEvents:
     def start(self):
         self.stop()
         self.stop_ev = threading.Event()
+        self._up, self._failed = set(), {}
+        self._open_all()
+        self.stats["started"] = time.time()
+        stop = self.stop_ev
+
+        def watch():
+            # 1.59.18 (M2): پورت اشغال/ممنوع ← هر ۶۰ ثانیه دوباره تلاش؛ شکست و بازگشت رویداد و تاریخچه دارند
+            while not stop.wait(60):
+                try:
+                    if self._failed:
+                        self._open_all()
+                except Exception:  # noqa — نگهبان نباید بمیرد
+                    log.exception("events watch")
+        th = threading.Thread(target=watch, name="events-watch", daemon=True)
+        th.start()
+        self._threads.append(th)
+
+    @staticmethod
+    def _port_err(e):
+        n = getattr(e, "winerror", None) or getattr(e, "errno", None)
+        if n in (10048, 98, 48):
+            return "پورت در اختیار برنامه‌ی دیگری است"
+        if n in (10013, 13):
+            return "پورت اشغال است یا دسترسی به آن ممنوع است (برنامه‌ی دیگر، مجوز یا فایروال)"      # 1.59.19: ویندوز برای پورت TCP اشغال هم 10013 می‌دهد
+        if n in (10049, 99, 49):
+            return "آدرس شنیدن روی این سرور وجود ندارد"
+        return str(e)
+
+    def _note_fail(self, kind, port, e, proto="UDP"):
+        msg = f"گیرنده‌ی {'Trap' if kind == 'trap' else 'Syslog'} روی {proto} {port} باز نشد: {self._port_err(e)}؛ هر ۶۰ ثانیه دوباره تلاش می‌شود"
+        key = (kind, proto)
+        first = key not in self._failed
+        self._failed[key] = msg
+        self._refresh_status()
+        log.error("%s: %s", kind, msg)
+        if first:
+            self.mon.emit("error", msg, "monitor")
+            if self.mon.history:
+                self.mon.history("monitor", "Trap/Syslog", "error", msg, "")
+
+    def _refresh_status(self):
+        """وضعیت هر گیرنده از روی خطاهای فعلی ساخته می‌شود (پیام قدیمی بعد از باز شدن دوباره نمی‌ماند و تکرار نمی‌شود)."""
+        for kind in ("trap", "syslog"):
+            fails = []
+            for (k, _pr), v in self._failed.items():
+                if k == kind and v not in fails:
+                    fails.append(v)
+            if fails:
+                self.status[kind] = "؛ ".join(fails)
+            elif self._listen_txt.get(kind):
+                self.status[kind] = self._listen_txt[kind]
+
+    def _note_ok(self, kind, proto):
+        was = self._failed.pop((kind, proto), None)
+        self._refresh_status()
+        if was:
+            msg = f"گیرنده‌ی {'Trap' if kind == 'trap' else 'Syslog'} ({proto}) دوباره باز شد"
+            self.mon.emit("info", msg, "monitor")
+            if self.mon.history:
+                self.mon.history("monitor", "Trap/Syslog", "ok", msg, "")
+
+    def _open_all(self):
         c = self.cfg()
-        if c["trap_enabled"]:
-            self._udp("trap", c["bind"], c["trap_port"], self._on_trap_pkt)
+        if c["trap_enabled"] and ("trap", "UDP") not in self._up:
+            if self._udp("trap", c["bind"], c["trap_port"], self._on_trap_pkt):
+                self._up.add(("trap", "UDP")); self._note_ok("trap", "UDP")
         if c["syslog_enabled"]:
-            self._udp("syslog", c["bind"], c["syslog_port"], lambda d, a, s: self.on_syslog(d, a[0]))
-            if c["syslog_tcp"]:
+            if ("syslog", "UDP") not in self._up and self._udp("syslog", c["bind"], c["syslog_port"], lambda d, a, s: self.on_syslog(d, a[0])):
+                self._up.add(("syslog", "UDP")); self._note_ok("syslog", "UDP")
+            if c["syslog_tcp"] and ("syslog", "TCP") not in self._up:
                 try:
                     srv = _TCPServer((c["bind"], c["syslog_port"]), _TCPHandler)
                     srv.mgr = self
@@ -401,11 +655,12 @@ class DevEvents:
                     th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, name="syslog-tcp", daemon=True)
                     th.start()
                     self._threads.append(th)
+                    self._up.add(("syslog", "TCP")); self._note_ok("syslog", "TCP")
                 except OSError as e:
-                    self.status["syslog"] += f"؛ TCP: {e}"
-        self.stats["started"] = time.time()
-        LISTEN.update(udp=sorted({p for p, on in ((c["trap_port"], c["trap_enabled"]), (c["syslog_port"], c["syslog_enabled"])) if on}),
-                      tcp=[c["syslog_port"]] if c["syslog_enabled"] and c["syslog_tcp"] else [], known=True)
+                    self._note_fail("syslog", c["syslog_port"], e, "TCP")
+        LISTEN.update(udp=sorted({p for p, on in ((c["trap_port"], c["trap_enabled"] and ("trap", "UDP") in self._up),
+                                                  (c["syslog_port"], c["syslog_enabled"] and ("syslog", "UDP") in self._up)) if on}),
+                      tcp=[c["syslog_port"]] if ("syslog", "TCP") in self._up else [], known=True)
 
     def stop(self):
         self.stop_ev.set()
@@ -423,6 +678,7 @@ class DevEvents:
         self._socks, self._tcp, self._threads = [], None, []
         LISTEN.update(udp=[], tcp=[])
         self.status = {"trap": "off", "syslog": "off"}
+        self._listen_txt = {}
 
     def _udp(self, kind, bind, port, handler):
         try:
@@ -432,11 +688,15 @@ class DevEvents:
             s.bind((bind, port))
             s.settimeout(0.5)
         except OSError as e:
-            self.status[kind] = f"خطا در باز کردن پورت UDP {port}: {e}"
-            log.error("%s: %s", kind, self.status[kind])
-            return
+            try:
+                s.close()
+            except (OSError, UnboundLocalError):
+                pass
+            self._note_fail(kind, port, e)
+            return False
         self._socks.append(s)
-        self.status[kind] = f"در حال شنیدن روی UDP {bind}:{port}"
+        self._listen_txt[kind] = f"در حال شنیدن روی UDP {bind}:{port}"
+        self._refresh_status()
         stop = self.stop_ev
 
         def loop():
@@ -455,6 +715,7 @@ class DevEvents:
         th = threading.Thread(target=loop, name=f"{kind}-udp", daemon=True)
         th.start()
         self._threads.append(th)
+        return True
 
     # ---- منبع
     def _sources(self):
@@ -542,7 +803,7 @@ class DevEvents:
                 pass
         d = describe_trap(tr)
         for r in self.cfg()["rules"]:                 # قاعده‌های کاربر برای Trap هم (روی نام و متن)
-            if re.search(r["match"], f"{d['name']} {d['msg']}", re.I):
+            if re.search(r["match"], f"{d['name']} {d['msg']}"[:TEXT_MAX], re.I):
                 d["sev"] = r["level"]
                 break
         if d["sev"] == "ignore":
@@ -579,7 +840,7 @@ class DevEvents:
             return                    # لاگ ترافیک/UTM فورتی‌گیت حجم زیاد دارد؛ پیش‌فرض ذخیره نمی‌شود
         level = sev_of(p["sev"])
         for r in c["rules"]:
-            if re.search(r["match"], f"{p['name']} {p['msg']}", re.I):
+            if re.search(r["match"], f"{p['name']} {p['msg']}"[:TEXT_MAX], re.I):
                 level = r["level"]
                 break
         if level == "ignore":
@@ -623,7 +884,7 @@ class DevEvents:
             return
         src = rec.get("tname") or rec["src"]
         what = "Trap" if rec["k"] == "trap" else "Syslog"
-        msg = f"«{src}» {what}: {rec.get('name') or ''} — {rec.get('msg', '')[:300]}"
+        msg = f"«{src}» {what}: {(rec.get('name') + ' — ') if rec.get('name') else ''}{rec.get('msg', '')[:300]}"
         if not t:
             self.mon.emit("warn" if rec["sev"] == "warn" else "error", msg, "monitor")
             return
@@ -632,15 +893,46 @@ class DevEvents:
             self.mon.emit("info", msg + " (در نگهداری / به‌خاطر پدر؛ بدون هشدار)", "monitor", tid=t["id"])
             return
         key = f"{rec['k']}:{rec.get('name') or rec.get('oid') or ''}"
+        if not (rec.get("name") or rec.get("oid")):
+            # 1.59.18 (M1): پیام بدون mnemonic ← کلید از متن نرمال‌شده (عدد/زمان حذف) + app/facility، تا خطاهای متفاوت یکدیگر را سرکوب نکنند
+            norm = re.sub(r"\d+", "#", re.sub(r"\s+", " ", str(rec.get("msg", "")).lower())).strip()[:160]
+            key = f"{rec['k']}:{rec.get('app') or ''}/{rec.get('fac', '')}:{norm}"
         now = time.time()
         with self._lock:
             if now - self._last_alert.get((t["id"], key), 0) < ALERT_GAP:
+                self._supp[(t["id"], key)] = self._supp.get((t["id"], key), 0) + 1
+                return
+            bw = self.__dict__.setdefault("_burst", {}).setdefault(t["id"], [now, 0, 0])
+            if now - bw[0] >= ALERT_GAP:
+                bw[:] = [now, 0, 0]
+            if bw[1] >= ALERT_BURST:
+                bw[2] += 1
+                if bw[2] == 1:
+                    cap = f"«{src}»: بیش از {ALERT_BURST} هشدار Trap/Syslog در ۵ دقیقه؛ بقیه‌ی هشدارهای این دستگاه تا پایان این بازه شمرده می‌شوند و جدا هشدار نمی‌دهند"
+                else:
+                    cap = ""
+            else:
+                bw[1] += 1
+                cap = None
+            if cap is not None:
+                if cap:
+                    self.mon.emit("warn", cap, "monitor", tid=t["id"])
+                    if self.mon.history:
+                        self.mon.history("monitor", t.get("name") or t["host"], "warn", cap, t.get("owner") or "")
                 return
             self._last_alert[(t["id"], key)] = now
+            if len(self._last_alert) > 5000:                 # سقف حافظه
+                for k0 in sorted(self._last_alert, key=self._last_alert.get)[:1000]:
+                    self._last_alert.pop(k0, None); self._supp.pop(k0, None)
+            supp = self._supp.pop((t["id"], key), 0)
+        if supp:
+            msg += f" ({supp} هشدار مشابه در ۵ دقیقه‌ی قبل سرکوب شد)"
         self.mon.emit("error" if rec["sev"] == "crit" else "warn", msg, "monitor", tid=t["id"])
         if self.mon.history:
-            self.mon.history("monitor", t.get("name") or t["host"], "error" if rec["sev"] == "crit" else "warn", f"{what}: {rec.get('name')} — {rec.get('msg', '')[:300]}",
-                             t.get("owner") or "")
+            nm = rec.get("name")
+            self.mon.history("monitor", t.get("name") or t["host"], "error" if rec["sev"] == "crit" else "warn",
+                             f"{what}: {nm + ' — ' if nm else ''}{rec.get('msg', '')[:300]}"
+                             + (f" ({supp} هشدار مشابه در ۵ دقیقه‌ی قبل سرکوب شد)" if supp else ""), t.get("owner") or "")
         if rec["sev"] == "crit":
             if t.get("notify"):
                 self.mon.notify("dev_event", msg)

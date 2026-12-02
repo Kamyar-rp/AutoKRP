@@ -12,6 +12,7 @@
 """
 import base64
 import contextlib
+import errno
 import hashlib
 import logging
 import os
@@ -26,7 +27,7 @@ from pathlib import Path
 import paramiko
 
 from . import atrest, paths
-from .abort import Aborted, Attempt
+from .abort import Aborted, Attempt, CANCEL_MSG
 from .vault import _restrict
 
 log = logging.getLogger(__name__)
@@ -160,7 +161,20 @@ class HostKeys:
         t = paramiko.Transport(sock, disabled_algorithms=algorithms({"legacy": legacy}))
         try:
             t.banner_timeout = timeout
-            t.start_client(timeout=timeout)
+            if attempt:
+                attempt.on_cancel(t.close)       # 1.59.13: لغو/مهلت، انتظار handshake را فوراً قطع کند (قبلاً تا ۱۰ ثانیه)
+                ev = threading.Event()
+                t.start_client(event=ev)
+                end = time.monotonic() + timeout
+                while not ev.wait(0.1):
+                    attempt.check()
+                    if time.monotonic() > end:
+                        raise socket.timeout("timed out")
+                attempt.check()
+                if not t.is_active():
+                    raise t.get_exception() or paramiko.SSHException("Negotiation failed.")
+            else:
+                t.start_client(timeout=timeout)
             return t.get_remote_server_key()
         finally:
             t.close()
@@ -244,6 +258,14 @@ def split_last(text):
     return text[i + len(LAST_MARK):].lstrip("\r\n") if i >= 0 else ""
 
 
+def conn_limit(timeout):
+    """1.59.13: مهلت هر مرحله‌ی اتصال (TCP، بنر، handshake) حداکثر ۱۵ ثانیه و نه بیشتر از مهلت کاربر."""
+    try:
+        return max(3, min(15, int(timeout)))
+    except (TypeError, ValueError):
+        return 15
+
+
 def run_linux(dev, creds, body, use_sudo, timeout, known_hosts, cancel, on_client=None, attempt=None):
     cli = paramiko.SSHClient()
     if isinstance(known_hosts, HostKeys):
@@ -252,9 +274,12 @@ def run_linux(dev, creds, body, use_sudo, timeout, known_hosts, cancel, on_clien
         cli.load_host_keys(str(known_hosts))
     cli.set_missing_host_key_policy(paramiko.RejectPolicy())
     try:
-        sock = attempt.connect(dev["host"], int(dev.get("port") or 22), 15) if attempt else None
+        ct = conn_limit(timeout)
+        if attempt:
+            attempt.on_cancel(cli.close)
+        sock = attempt.connect(dev["host"], int(dev.get("port") or 22), ct) if attempt else None
         cli.connect(dev["host"], port=int(dev.get("port") or 22), username=creds["username"], password=creds["password"],
-                    timeout=15, banner_timeout=15, auth_timeout=20, look_for_keys=False, allow_agent=False,
+                    timeout=ct, banner_timeout=ct, auth_timeout=min(20, max(ct, 5)), look_for_keys=False, allow_agent=False,
                     disabled_algorithms=algorithms(dev), sock=sock)
         if on_client:
             on_client(cli)
@@ -292,8 +317,39 @@ def join_outputs(pairs):
     return "\n".join(f"##### {cmd}\n{(res or '').rstrip()}\n" for cmd, res in pairs)
 
 
+def _interruptible(fn, attempt, cancel):
+    """1.59.15: netmiko روی دستگاهی که وصل می‌شود ولی prompt نمی‌دهد تا ۱۲–۲۰ ثانیه در حلقه‌ی خواندن خودش می‌ماند
+    و بستن سوکت آن را قطع نمی‌کند. اجرا در ترد جدا؛ لغو/مهلت فوراً برمی‌گردد و ترد رهاشده با بسته‌شدن سوکت تمام می‌شود."""
+    box = {}
+    done = threading.Event()
+
+    def work():
+        try:
+            box["r"] = fn()
+        except BaseException as e:  # noqa: BLE001 — به ترد اصلی منتقل می‌شود
+            box["e"] = e
+        finally:
+            done.set()
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    while not done.wait(0.1):
+        if (attempt is not None and attempt.cancelled) or cancel.is_set():
+            if attempt is not None:
+                attempt.cancel()
+            raise Aborted(CANCEL_MSG)
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
+
+
 def run_netmiko(dev, creds, body, mode, save_config, timeout, known_hosts, cancel, on_client=None, raw=False, attempt=None,
                 last_out=None):
+    return _interruptible(lambda: _run_netmiko(dev, creds, body, mode, save_config, timeout, known_hosts, cancel, on_client,
+                                               raw, attempt, last_out), attempt, cancel)
+
+
+def _run_netmiko(dev, creds, body, mode, save_config, timeout, known_hosts, cancel, on_client=None, raw=False, attempt=None,
+                 last_out=None):
     from netmiko import ConnectHandler
     lines = [l.rstrip() for l in body.replace("\r\n", "\n").split("\n") if l.strip() and not l.strip().startswith("!#")]
     if dev.get("protocol") == "telnet":
@@ -301,17 +357,19 @@ def run_netmiko(dev, creds, body, mode, save_config, timeout, known_hosts, cance
             raise SshError("Telnet برای این نوع دستگاه پشتیبانی نمی‌شود")
         conn = ConnectHandler(device_type=dev["device_type"] + "_telnet", host=dev["host"], port=int(dev.get("port") or 23),
                               username=creds["username"], password=creds["password"], secret=creds.get("secret") or "",
-                              conn_timeout=15, auth_timeout=20, timeout=timeout, fast_cli=False)
+                              conn_timeout=conn_limit(timeout), auth_timeout=min(20, max(conn_limit(timeout), 5)), timeout=timeout,
+                              fast_cli=False)
         return _netmiko_session(conn, dev, lines, mode, save_config, timeout, cancel, on_client, raw, last_out)
     params = dict(device_type=dev["device_type"], host=dev["host"], port=int(dev.get("port") or 22),
                   username=creds["username"], password=creds["password"], secret=creds.get("secret") or "",
-                  conn_timeout=15, auth_timeout=20, banner_timeout=15, timeout=timeout, fast_cli=False,
+                  conn_timeout=conn_limit(timeout), auth_timeout=min(20, max(conn_limit(timeout), 5)),
+                  banner_timeout=conn_limit(timeout), timeout=timeout, fast_cli=False,
                   use_keys=False, allow_agent=False, ssh_strict=True, system_host_keys=False,
                   alt_host_keys=True, disabled_algorithms=algorithms(dev))
     with (known_hosts.temp(dev["host"], int(dev.get("port") or 22)) if isinstance(known_hosts, HostKeys)
           else contextlib.nullcontext(str(known_hosts))) as kf:
         if attempt:
-            params["sock"] = attempt.connect(dev["host"], int(dev.get("port") or 22), 15)
+            params["sock"] = attempt.connect(dev["host"], int(dev.get("port") or 22), conn_limit(timeout))
         conn = ConnectHandler(**params, alt_key_file=kf)
     return _netmiko_session(conn, dev, lines, mode, save_config, timeout, cancel, on_client, raw, last_out)
 
@@ -369,10 +427,20 @@ def friendly(e):
         return "احراز هویت رد شد؛ یوزر یا پسورد را بررسی کنید"
     if isinstance(e, (socket.timeout, TimeoutError)) or "Timeout" in name:
         return "اتصال یا پاسخ در زمان مقرر برقرار نشد (timeout)"
-    if isinstance(e, (ConnectionRefusedError, OSError)) and "refused" in str(e).lower():
+    en = getattr(e, "winerror", None) or getattr(e, "errno", None)
+    # 1.59.13: ویندوز برای 10061 متن «Unknown error» می‌دهد؛ تشخیص با errno
+    if isinstance(e, ConnectionRefusedError) or en in (errno.ECONNREFUSED, 10061) or "refused" in str(e).lower():
         return "اتصال رد شد؛ پورت یا سرویس SSH را بررسی کنید"
+    if en in (errno.ETIMEDOUT, 10060):
+        return "اتصال یا پاسخ در زمان مقرر برقرار نشد (timeout)"
+    if en in (errno.EHOSTUNREACH, errno.ENETUNREACH, 10065, 10051):
+        return "مقصد در دسترس نیست (مسیر شبکه یا فایروال را بررسی کنید)"
+    if en in (errno.ECONNRESET, 10054):
+        return "اتصال از طرف دستگاه قطع شد"
     if isinstance(e, socket.gaierror):
         return "نام میزبان پیدا نشد"
+    if "banner" in msg:
+        return "دستگاه پاسخ SSH نداد (بنر SSH نرسید)؛ پورت یا سرویس SSH را بررسی کنید"
     if "enable" in str(e).lower() or "privilege" in str(e).lower():
         return f"ورود به حالت enable ناموفق بود: {e}"
     return f"{name}: {str(e)[:300]}"
@@ -491,6 +559,11 @@ class SshRunner:
                 att = job["attempts"][dev["id"]] = Attempt()
                 if job["cancel"].is_set():
                     att.cancel()
+                # 1.59.13: کل مرحله‌ی اتصال (کلید میزبان + اتصال + ورود) حداکثر همان مهلت کاربر (قبلاً مهلت‌های داخلی جمع می‌شدند)
+                budget = max(conn_limit(timeout), min(int(timeout), 30))
+                wd = threading.Timer(budget, att.expire)
+                wd.daemon = True
+                wd.start()
                 if dev.get("protocol") == "telnet":
                     state, fp, old = "telnet", "", ""        # Telnet کلید میزبان ندارد
                 else:
@@ -501,7 +574,9 @@ class SshRunner:
                                    "اگر تغییر را تأیید می‌کنید از «کلیدهای میزبان» کلید قبلی را حذف کنید.")
                 if state == "new":
                     self._emit("warn", f"SSH: کلید میزبان {dev['host']} برای اولین بار ثبت شد ({fp})", "ssh")
-                keep = lambda c: job["clients"].__setitem__(dev["id"], c)
+                def keep(c, _wd=wd):
+                    _wd.cancel()
+                    job["clients"][dev["id"]] = c
                 if job["kind"] == "test":
                     body = TEST_COMMANDS.get(dev["device_type"], "")
                 if job["kind"] == "backup":
@@ -545,10 +620,19 @@ class SshRunner:
                 if job["kind"] == "test" and ok:
                     msg = (text.strip().splitlines() or ["متصل شد"])[-1][:200]
         except Exception as e:
-            ok, msg = False, friendly(e)
+            a = job["attempts"].get(dev["id"])
+            if job["cancel"].is_set() and not (a is not None and a.timed_out):
+                ok, msg = False, CANCEL_MSG
+            elif a is not None and a.timed_out and not job["cancel"].is_set():
+                ok, msg = False, f"اتصال در {budget} ثانیه برقرار نشد (timeout)"
+            else:
+                ok, msg = False, friendly(e)
             text = text or msg
             log.info("ssh %s: %s", dev["host"], e)
         finally:
+            w = locals().get("wd")
+            if w is not None:
+                w.cancel()
             job["clients"].pop(dev["id"], None)
             job["attempts"].pop(dev["id"], None)
         if job["cancel"].is_set() and not ok:

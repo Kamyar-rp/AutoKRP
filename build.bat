@@ -48,7 +48,8 @@ rem 1.33: exact list of bundled libraries for "About -> security check" (vulnera
 "%PY%" -m pip install pip-audit >nul
 echo.
 echo === Dependency audit (pip-audit) ===
-rem GHSA-r374-rxx8-8654 (paramiko SHA-1): no fixed release yet; SHA-1 is disabled except per-device legacy switch
+rem GHSA-r374-rxx8-8654 = CVE-2026-44405 = PYSEC-2026-2858 (paramiko 4 allows RSA/SHA-1; pip-audit lists it twice -> "2 ignored").
+rem paramiko 5 "fixes" it by removing SHA-1, which some old devices need: kept <5 on purpose; SHA-1 is disabled except the per-device legacy switch
 rem Network failure (timeout to pypi.org) is not the same as a vulnerability: retry with OSV, then report clearly.
 set AUDLOG=%TEMP%\autokrp_audit.txt
 "%PY%" -m pip_audit -l --timeout 60 --progress-spinner off --ignore-vuln GHSA-r374-rxx8-8654 > "%AUDLOG%" 2>&1

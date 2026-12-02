@@ -29,12 +29,12 @@ from . import atrest, paths
 
 log = logging.getLogger(__name__)
 
-KINDS = ("sd", "sh", "pm", "ph", "ev")      # ev = رخداد Trap/Syslog (1.35)
+KINDS = ("sd", "sh", "pm", "ph", "ev", "sf")      # ev = رخداد Trap/Syslog (1.35)؛ sf = پورت‌های پایش سریع ۵ ثانیه‌ای (1.59.14)
 ZPFX = "AKRZ:"
-TABLE = {"sd": "akrp_ts_d", "pm": "akrp_ts_d", "sh": "akrp_ts_h", "ph": "akrp_ts_h", "ev": "akrp_ev"}
+TABLE = {"sd": "akrp_ts_d", "pm": "akrp_ts_d", "sf": "akrp_ts_d", "sh": "akrp_ts_h", "ph": "akrp_ts_h", "ev": "akrp_ev"}
 EV_K = {"trap": 1, "syslog": 2}
 EV_SEV = {"crit": 1, "warn": 2, "info": 3, "ok": 4}
-KCODE = {"sd": 1, "sh": 1, "pm": 2, "ph": 2}
+KCODE = {"sd": 1, "sh": 1, "pm": 2, "ph": 2, "sf": 3}
 DAY, MONTH = 86400, "month"
 FUTURE_DAYS, FUTURE_MONTHS = 3, 2
 BATCH = 500
@@ -90,6 +90,8 @@ class FileTS:
     def path(self, kind, tid, t):
         if kind == "sd":
             return self._tdir(tid) / f"f_{_day(t)}.log"
+        if kind == "sf":
+            return self._tdir(tid) / f"q_{_day(t)}.log"
         if kind == "sh":
             return self._tdir(tid) / f"h_{_month(t)}.log"
         if kind == "pm":
@@ -102,7 +104,7 @@ class FileTS:
 
     @staticmethod
     def encode(kind, rec):
-        if kind in ("sd", "sh"):
+        if kind in ("sd", "sh", "sf"):
             return zenc(rec)
         return atrest._enc_line(json.dumps(rec, separators=(",", ":"), ensure_ascii=kind != "ev"))
 
@@ -119,7 +121,7 @@ class FileTS:
     def read_file(kind, p):
         out = []
         try:
-            if kind in ("sd", "sh"):
+            if kind in ("sd", "sh", "sf"):
                 text = p.read_text(encoding="ascii", errors="ignore")
                 for line in text.splitlines():
                     if line.startswith(ZPFX):
@@ -138,12 +140,12 @@ class FileTS:
         return out
 
     def get(self, kind, tid, since, until):
-        if kind in ("sd", "pm"):
+        if kind in ("sd", "pm", "sf"):
             names = _days(since, until, "%Y%m%d")
         else:
             names = _days(since - 3600, until, "%Y%m")
-        d = self._tdir(tid, make=False) if kind in ("sd", "sh") else self.base()
-        pfx = {"sd": "f_", "sh": "h_", "pm": "m_", "ph": "h_"}[kind]
+        d = self._tdir(tid, make=False) if kind in ("sd", "sh", "sf") else self.base()
+        pfx = {"sd": "f_", "sh": "h_", "pm": "m_", "ph": "h_", "sf": "q_"}[kind]
         out = []
         for n in names:
             for p in (d / f"{pfx}{n}.log", d / f"{pfx}{n}.log.mig"):
@@ -163,6 +165,7 @@ class FileTS:
             for d in sd.iterdir():
                 if d.is_dir() and d.name.isdigit():
                     out += [("sd", int(d.name), f) for f in d.glob("f_*.log")] + [("sh", int(d.name), f) for f in d.glob("h_*.log")]
+                    out += [("sf", int(d.name), f) for f in d.glob("q_*.log")]
         ev = b / "events"
         if ev.exists():
             out += [("ev", 0, f) for f in ev.glob("e_*.log")]
@@ -183,7 +186,7 @@ class FileTS:
         """پایان بازه‌ی زمانی یک فایل (برای پاک کردن)."""
         stem = p.name.split(".")[0][2:]
         try:
-            if kind in ("sd", "pm", "ev"):
+            if kind in ("sd", "pm", "ev", "sf"):
                 return datetime.strptime(stem, "%Y%m%d").timestamp() + 86400
             m = datetime.strptime(stem, "%Y%m")
             nxt = datetime(m.year + (m.month == 12), m.month % 12 + 1, 1)
@@ -217,7 +220,7 @@ class FileTS:
         """{kind: {tid: bytes}} و حجم روز کامل قبل."""
         out = {k: {} for k in KINDS}
         y = _day(time.time() - 86400)
-        day = {"sd": 0, "pm": 0, "ev": 0}
+        day = {"sd": 0, "pm": 0, "ev": 0, "sf": 0}
         days_pm, names = 0, []
         for k, tid, p in self.files():
             try:
@@ -572,7 +575,7 @@ class MySqlTS:
                 break
 
     def drop(self, tid):
-        for kind in ("sd", "sh"):
+        for kind in ("sd", "sh", "sf"):
             self.purge(kind, 2 ** 32 - 1, tid)
 
     def drop_missing(self, alive):
@@ -595,12 +598,12 @@ class MySqlTS:
         if self._sizes[1] is not None and time.time() - self._sizes[0] < max_age:
             return self._sizes[1]
         if self._skip():
-            return {"by": {k: {} for k in KINDS}, "day": {"sd": 0, "pm": 0, "ev": 0}, "days_pm": 0, "oldest": None}
+            return {"by": {k: {} for k in KINDS}, "day": {"sd": 0, "pm": 0, "ev": 0, "sf": 0}, "days_pm": 0, "oldest": None}
 
         def go(cn):
             c = cn.cursor()
             out = {k: {} for k in KINDS}
-            for table, kinds in (("akrp_ts_d", {1: "sd", 2: "pm"}), ("akrp_ts_h", {1: "sh", 2: "ph"})):
+            for table, kinds in (("akrp_ts_d", {1: "sd", 2: "pm", 3: "sf"}), ("akrp_ts_h", {1: "sh", 2: "ph"})):
                 if table in self.missing:
                     continue
                 c.execute(f"SELECT k, tid, SUM(LENGTH(d)) + COUNT(*) * 24 FROM {table} GROUP BY k, tid")  # nosec B608
@@ -608,11 +611,11 @@ class MySqlTS:
                     if k in kinds:
                         out[kinds[k]][int(tid)] = int(n or 0)
             y0 = int(time.time() // DAY - 1) * DAY
-            day = {"sd": 0, "pm": 0, "ev": 0}
+            day = {"sd": 0, "pm": 0, "ev": 0, "sf": 0}
             if "akrp_ts_d" not in self.missing:
                 c.execute("SELECT k, SUM(LENGTH(d)) + COUNT(*) * 24 FROM akrp_ts_d WHERE t >= %s AND t < %s GROUP BY k", (y0, y0 + DAY))
                 for k, n in c.fetchall():
-                    day["sd" if k == 1 else "pm"] = int(n or 0)
+                    day[{1: "sd", 2: "pm", 3: "sf"}.get(k, "pm")] = int(n or 0)
             try:
                 c.execute("SELECT SUM(LENGTH(d)) + COUNT(*) * 40 FROM akrp_ev")
                 out["ev"][0] = int(c.fetchone()[0] or 0)
@@ -782,12 +785,12 @@ class PgTS(MySqlTS):
         if self._sizes[1] is not None and time.time() - self._sizes[0] < max_age:
             return self._sizes[1]
         if self._skip():
-            return {"by": {k: {} for k in KINDS}, "day": {"sd": 0, "pm": 0, "ev": 0}, "days_pm": 0, "oldest": None}
+            return {"by": {k: {} for k in KINDS}, "day": {"sd": 0, "pm": 0, "ev": 0, "sf": 0}, "days_pm": 0, "oldest": None}
 
         def go(cn):
             c = cn.cursor()
             out = {k: {} for k in KINDS}
-            for table, kinds in (("akrp_ts_d", {1: "sd", 2: "pm"}), ("akrp_ts_h", {1: "sh", 2: "ph"})):
+            for table, kinds in (("akrp_ts_d", {1: "sd", 2: "pm", 3: "sf"}), ("akrp_ts_h", {1: "sh", 2: "ph"})):
                 if table in self.missing:
                     continue
                 c.execute(f"SELECT k, tid, SUM(octet_length(d)) + COUNT(*) * 24 FROM {table} GROUP BY k, tid")  # nosec B608
@@ -795,11 +798,11 @@ class PgTS(MySqlTS):
                     if k in kinds:
                         out[kinds[k]][int(tid)] = int(n or 0)
             y0 = int(time.time() // DAY - 1) * DAY
-            day = {"sd": 0, "pm": 0, "ev": 0}
+            day = {"sd": 0, "pm": 0, "ev": 0, "sf": 0}
             if "akrp_ts_d" not in self.missing:
                 c.execute("SELECT k, SUM(octet_length(d)) + COUNT(*) * 24 FROM akrp_ts_d WHERE t >= %s AND t < %s GROUP BY k", (y0, y0 + DAY))
                 for k, n in c.fetchall():
-                    day["sd" if k == 1 else "pm"] = int(n or 0)
+                    day[{1: "sd", 2: "pm", 3: "sf"}.get(k, "pm")] = int(n or 0)
             if "akrp_ev" not in self.missing:
                 c.execute("SELECT SUM(octet_length(d)) + COUNT(*) * 40 FROM akrp_ev")
                 out["ev"][0] = int(c.fetchone()[0] or 0)
@@ -900,7 +903,7 @@ class Store:
                 for k in KINDS:
                     for tid, n in m["by"][k].items():
                         tot["by"][k][tid] = tot["by"][k].get(tid, 0) + n
-                for k in ("sd", "pm", "ev"):
+                for k in ("sd", "pm", "ev", "sf"):
                     tot["day"][k] += m["day"].get(k, 0)
                 if m["oldest"] and (not tot["oldest"] or m["oldest"] < tot["oldest"]):
                     tot["oldest"] = m["oldest"]
@@ -930,7 +933,7 @@ class Store:
             self.mig.update(running=True, error="")
             todo = [x for x in self.files.files()]
             b = self.files.base()
-            todo += [(("sd" if p.name.startswith("f_") else "sh"), int(p.parent.name), p)
+            todo += [(("sd" if p.name.startswith("f_") else "sf" if p.name.startswith("q_") else "sh"), int(p.parent.name), p)
                      for p in (b / "snmp").glob("*/*.log.mig")] if (b / "snmp").exists() else []
             todo += [(("pm" if p.name.startswith("m_") else "ph"), 0, p) for p in b.glob("*.log.mig")]
             todo += [("ev", 0, p) for p in (b / "events").glob("*.log.mig")] if (b / "events").exists() else []

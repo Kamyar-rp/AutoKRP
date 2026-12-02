@@ -37,10 +37,13 @@ async function renderAuditTab(body) {
   const read = () => ({ enabled: $("#auOn", body).checked, host: $("#auHost", body).value.trim(), port: Number($("#auPort", body).value) || 514,
     proto: $("#auProto", body).value, format: $("#auFmt", body).value, facility: Number($("#auFac", body).value) || 13, hostname: $("#auHn", body).value.trim(),
     verify_tls: $("#auVer", body).checked, cats: $$("[data-auc]", body).filter((x) => x.checked).map((x) => x.dataset.auc) });
-  $("#auSave", body).onclick = (e) => withSpin(e.currentTarget, async () => {
-    const x = await api("audit_cfg_save", read(), $("#auAll", body).checked); if (!x.ok) return toast(x.error, "error");
-    toast("ذخیره شد", "ok"); renderAuditTab(body);
-  });
+  const auBase = JSON.stringify(read());
+  const auSave = async () => {
+    const x = await api("audit_cfg_save", read(), $("#auAll", body).checked); if (!x.ok) { toast(x.error, "error"); return false; }
+    toast("ذخیره شد", "ok"); renderAuditTab(body); return true;
+  };
+  regSideSave("audit", { dirty: () => body.isConnected && JSON.stringify(read()) !== auBase, save: auSave });      // 1.59.18 (M3)
+  $("#auSave", body).onclick = (e) => withSpin(e.currentTarget, auSave);
   $("#auTest", body).onclick = (e) => withSpin(e.currentTarget, async () => { const x = await api("audit_test", read()); toast(x.ok ? x.message : x.error, x.ok ? "ok" : "error"); });
   $("#auVerify", body).onclick = (e) => withSpin(e.currentTarget, async () => {
     const x = await api("audit_verify"); if (!x.ok) return toast(x.error, "error");

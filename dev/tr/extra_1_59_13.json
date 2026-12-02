@@ -1,0 +1,10 @@
+{
+  "، آخرین نوشتن": ", last written",
+  "، در انتظار باز شدن: {0}": ", waiting for unlock: {0}",
+  "اتصال از طرف دستگاه قطع شد": "The device closed the connection",
+  "اتصال در {0} ثانیه برقرار نشد (timeout)": "Could not connect within {0} seconds (timeout)",
+  "خطای نوشتن لاگ: {0}": "Log write errors: {0}",
+  "لاگ:": "Log:",
+  "مقصد در دسترس نیست (مسیر شبکه یا فایروال را بررسی کنید)": "Destination unreachable (check the network route or firewall)",
+  "ورود وب: %s از %s": "Web sign-in: %s from %s"
+}

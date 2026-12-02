@@ -31,6 +31,17 @@ DEFAULT_CONFIG = {"port": 8443, "bind": "0.0.0.0", "session_timeout_minutes": 30
                   "allowed_networks": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
                   "lockout_threshold": 5, "lockout_minutes": 15, "max_connections": 200, "max_connections_per_ip": 40,
                   "ad_session_hours": 12, "allowed_hosts": []}
+
+
+def defaults():
+    """پیش‌فرض نصب تازه. بیلد فقط‌مانیتورینگ (بدون امنیت و دستگاه) نمایشگر دیواری/NOC است ← بی‌کاری ۱۲ ساعت (1.59.15)."""
+    from . import buildcfg
+    d = copy.deepcopy(DEFAULT_CONFIG)
+    if not buildcfg.has("sec", "dev"):
+        d["session_timeout_minutes"] = 720
+    return d
+
+
 AAD = b"autokrp-server-user:"
 ROLES = ("admin", "operator", "readonly")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,32}$")
@@ -82,7 +93,7 @@ def save(data):
 def config():
     """پیکربندی سرور (بدون نیاز به کلید). پیش از راه‌اندازی: پیش‌فرض.
     fail-closed: اگر فایل هست ولی خوانده یا اعتبارسنجی نشد، سرور فقط روی localhost و فقط برای localhost بالا می‌آید."""
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = defaults()
     if exists():
         try:
             got = load().get("config") or {}
@@ -162,7 +173,7 @@ def create_server(username, pw, strong=True):
         raise AuthError("سرور از قبل راه‌اندازی شده است.")
     master = os.urandom(KEY_LEN)
     rec = new_user_record(master, username, pw, "admin", strong=strong)
-    data = {"version": 1, "users": [rec], "config": dict(DEFAULT_CONFIG)}
+    data = {"version": 1, "users": [rec], "config": defaults()}
     with LOCK:
         if exists():
             raise AuthError("سرور از قبل راه‌اندازی شده است.")

@@ -126,6 +126,27 @@ TH_KEYS = ("cpu", "mem", "disk", "temp", "util", "err")
 TH_DEFAULT = {"cpu": [80, 95], "mem": [85, 95], "disk": [85, 95], "temp": [None, None], "util": [80, 95], "err": [10, 100]}
 LOCAL_CONCURRENCY = 64         # 1.34: خواندن هم‌زمان در حلقه‌ی درون برنامه (بدون کارگر)
 MIN_INTERVAL_SNMP = 30         # سند Cisco: poll پرتکرار بار CPU دستگاه را بالا می‌برد
+# 1.59.14 پایش سریع: فقط ترافیک و وضعیت چند پورت انتخابی (یک GET کوچک)، نه کل دستگاه
+FAST_PER_DEVICE = 8
+FAST_DEFAULT = {"interval": 5, "keep_s": 7, "max_ports": 64}
+FAST_LIMITS = {"interval": (5, 60), "keep_s": (1, 30), "max_ports": (1, 500)}
+
+
+def fast_cfg(mon):
+    """تنظیمات کلی پایش سریع از settings["monitor"]["fast"] (با مرز مجاز)."""
+    f = (mon or {}).get("fast") if isinstance(mon, dict) else None
+    f = f if isinstance(f, dict) else {}
+    out = {}
+    for k, d in FAST_DEFAULT.items():
+        lo, hi = FAST_LIMITS[k]
+        try:
+            v = int(f.get(k, d))
+        except (TypeError, ValueError):
+            v = d
+        out[k] = max(lo, min(hi, v))
+    return out
+
+
 # مسیرهای مجازی لینوکس در hrStorage (snap همیشه ۱۰۰٪، tmpfs و …) هشدار کاذب دیسک می‌دادند
 _PSEUDO_FS = re.compile(r"^/(snap|run|dev|sys|proc|var/lib/(docker|containers|kubelet)|var/snap)(/|$)")
 TH_TITLES = {"cpu": "CPU (٪)", "mem": "حافظه (٪)", "disk": "دیسک (٪)", "temp": "دما (°C)",
@@ -893,6 +914,13 @@ def clean_cfg(c):
         n = str(n or "").strip()[:80]
         if n and n not in watch:
             watch.append(n)
+    fast = []                                   # 1.59.14: پورت‌های پایش سریع (۵ ثانیه‌ای)
+    for n in (c.get("fast_ports") or [])[:300]:
+        n = str(n or "").strip()[:80]
+        if n and n not in fast:
+            fast.append(n)
+    if len(fast) > FAST_PER_DEVICE:
+        raise SnmpError(f"حداکثر {FAST_PER_DEVICE} پورت پایش سریع در هر دستگاه.")
     oids = []
     raw = c.get("oids") or []
     if len(raw) > MAX_OIDS:
@@ -923,7 +951,7 @@ def clean_cfg(c):
         prof = "auto"
     ext = clean_pol_fields(c)
     return {"vendor": vendor, "collect": {k: 1 if col.get(k, True) else 0 for k in ("cpu", "mem", "disk", "env", "if")},
-            "th": th, "after": after, "retries": retries, "watch": watch, "oids": oids,
+            "th": th, "after": after, "retries": retries, "watch": watch, "fast_ports": fast, "oids": oids,
             "if_hist": ext["hist"]["if"], "profile": prof, **ext,
             "show_ports": [str(x).strip()[:80] for x in (c.get("show_ports") or [])[:4] if str(x).strip()]}
 
@@ -1063,6 +1091,7 @@ class SnmpRuntime:
         self.phist = {}         # 1.35: tid → {پورت نمایشی: deque[(t، ورودی، خروجی)]} برای نمودار کوچک جدول و NOC
         self._prof_sig = None
         self._sem = None
+        self.fast = FastPoll(self)  # 1.59.14
 
     # ---- اعتبارنامه از vault
     def cred_for(self, t):
@@ -1199,6 +1228,7 @@ class SnmpRuntime:
             er = rate(k + ":err", x["err"], 32)
             ds = rate(k + ":disc", x["disc"], 32)
             row = {k2: x[k2] for k2 in ("idx", "name", "descr", "alias", "type", "admin", "oper", "speed")}
+            row["bits"] = x.get("bits") or 64
             row.update(in_bps=round(ib * 8) if ib is not None else None, out_bps=round(ob * 8) if ob is not None else None,
                        err_min=round(er * 60, 1) if er is not None else None, disc_min=round(ds * 60, 1) if ds is not None else None,
                        watch=x["name"] in watch)
@@ -1520,15 +1550,23 @@ class SnmpRuntime:
             if kh:
                 self.ts.purge("sh", now - (kh + 31) * 86400, tid)
 
+        try:
+            self.ts.purge("sf", now - (self.fast.cfg()["keep_s"] + 1) * 86400)
+        except Exception:
+            log.exception("snmp fast purge")
+
     def remove_files(self, tid):
         self.ts.drop(tid)
 
-    def series(self, tid, rng, keys, keep_days=0, res=300):
+    def series(self, tid, rng, keys, keep_days=0, res=300, fast=None):
         """{step, times, data: {key: {avg:[], max:[]}}} — rng: بازه‌ی آماده یا {"from", "to"} (trange).
         داده‌ی دقیق (۱ یا ۵ دقیقه) فقط keep_days روز اخیر؛ بازه‌ی بلندتر یا قدیمی‌تر از داده‌ی ساعتی."""
         from . import trange
         now = time.time()
         since, until = trange.resolve(rng, now)
+        fs = self.fast.series(tid, since, until, keys, now, fast) if fast else None   # 1.59.14: فقط پورت‌های سریع، بازه‌ی کوتاه
+        if fs is not None:
+            return fs
         f_ok = not keep_days or since >= now - keep_days * 86400 + 600
         step = trange.pick_step(until - since, res if f_ok else 3600)
         if step < 3600 and since < now - 2 * 86400 and not any(self.ts.files.has_day(tid, x) for x in trange.days(since, until, "%Y%m%d")) \
@@ -1898,3 +1936,203 @@ class LiveProbe:
         v["seq"] += 1
         v["samples"].append({"seq": v["seq"], "t": round(now, 1), "cpu": (raw.get("cpu") or {}).get("value"),
                              "mem": (raw.get("mem") or {}).get("pct"), "rtt": raw.get("rtt"), "ports": ports})
+
+
+class FastPoll:
+    """1.59.14: پایش سریع پورت‌های انتخابی (پیش‌فرض هر ۵ ثانیه، تنظیمات ← مانیتورینگ).
+    فقط ifHCIn/OutOctets و ifOperStatus همان پورت‌ها با یک GET (بار دستگاه ناچیز)؛ بقیه‌ی دستگاه همان بررسی عادی.
+    داده در نوع جدای «sf» با نگهداری keep_s روز؛ بعد از آن تاریخچه‌ی ۱ دقیقه/ساعتی عادی دستگاه می‌ماند.
+    نمودار پورت برای بازه‌ی ≤ ۲۴ ساعت از همین داده (با بیشینه‌ی واقعی) خوانده می‌شود. هشدارها همان بررسی عادی‌اند."""
+    MAX_SPAN = 86400
+    STEPS = (5, 10, 15, 30, 60, 120, 300)
+    TARGET = 720
+
+    def __init__(self, rt):
+        self.rt = rt
+        self.s = {}                 # tid → {"next", "busy", "prev": {name: (t, in, out)}, "err", "last"}
+        self._lock = threading.Lock()
+
+    def cfg(self):
+        try:
+            return fast_cfg(self.rt.settings.get("monitor"))
+        except Exception:  # noqa — تنظیمات در دسترس نیست (تست)
+            return dict(FAST_DEFAULT)
+
+    @staticmethod
+    def ports(t):
+        c = t.get("_cfg") or load_cfg(t)
+        return list(c.get("fast_ports") or [])
+
+    def status(self, tid):
+        with self._lock:
+            x = self.s.get(int(tid))
+            return {"err": x["err"], "last": x["last"]} if x else None
+
+    def tick(self, targets, states, now):
+        """از حلقه‌ی مانیتورینگ (هر ثانیه). targets: {tid: هدف}، states: وضعیت فعلی هدف‌ها."""
+        cf = self.cfg()
+        want, total = {}, 0
+        for tid, t in targets.items():
+            if t.get("kind") != "snmp" or not t.get("enabled"):
+                continue
+            names = self.ports(t)[:FAST_PER_DEVICE]
+            if not names:
+                continue
+            names = names[:max(0, cf["max_ports"] - total)]      # سقف کل پورت‌های سریع (بار برنامه و حجم)
+            if not names:
+                break
+            total += len(names)
+            want[tid] = (t, names)
+        due = []
+        with self._lock:
+            for tid in [k for k in self.s if k not in want]:
+                del self.s[tid]
+            for tid, (t, names) in want.items():
+                st = (states or {}).get(tid) or {}
+                if st.get("status") == "down":           # دستگاه قطع: فقط بررسی عادی
+                    continue
+                x = self.s.setdefault(tid, {"next": now, "busy": False, "prev": {}, "err": "", "last": 0})
+                if not x["busy"] and now >= x["next"]:
+                    x["busy"], x["next"] = True, now + cf["interval"]
+                    due.append((t, names, x))
+        for t, names, x in due:
+            try:
+                self._poll(t, names, x, cf)
+            except Exception as e:  # noqa — یک هدف خراب نباید حلقه را بکشد
+                log.exception("snmp fast %s", t.get("host"))
+                x["err"], x["busy"] = e.__class__.__name__, False
+
+    def _idx(self, tid, names):
+        lv = self.rt.live.get(tid) or {}
+        by = {i["name"]: i for i in lv.get("ifs") or []}
+        return {n: by[n] for n in names if n in by and by[n].get("idx") is not None}
+
+    def _poll(self, t, names, x, cf):
+        tid = t["id"]
+        ix = self._idx(tid, names)
+        if not ix:                                   # هنوز بررسی عادی اول انجام نشده (شماره‌ی پورت‌ها معلوم نیست)
+            x["err"], x["busy"] = "در انتظار اولین بررسی عادی دستگاه", False
+            return
+        if self.rt._demo(t):
+            try:
+                self._demo(t, ix, x)
+            finally:
+                x["busy"] = False
+            return
+        try:
+            cred = self.rt.cred_for(t)
+        except SnmpError as e:
+            x["err"], x["busy"] = str(e), False
+            return
+        oids, back = [], {}
+        for n, r in ix.items():
+            i = r["idx"]
+            cols = (IF_X["in64"], IF_X["out64"]) if r.get("bits", 64) == 64 else (IF_T["in32"], IF_T["out32"])
+            for k, c in (("in", cols[0]), ("out", cols[1]), ("oper", IF_T["oper"])):
+                o = f"{c}.{i}"
+                oids.append(o)
+                back[o] = (n, k)
+        timeout = max(1.0, min(float(t.get("timeout") or 3), cf["interval"] * 0.8))
+        fut = asyncio.run_coroutine_threadsafe(
+            self.rt.client.aget(cred, t["host"], t.get("port") or 161, oids, timeout, 0), self.rt.client._ensure())
+
+        def fin(f):
+            try:
+                vals = {}
+                for o, v in f.result().items():
+                    k = back.get(norm_oid(o)) or back.get(o)
+                    if k:
+                        vals.setdefault(k[0], {})[k[1]] = v
+                self._done(tid, ix, vals, x, time.time())
+            except SnmpError as e:
+                x["err"] = str(e)
+            except BaseException as e:  # noqa
+                x["err"] = e.__class__.__name__
+            finally:
+                x["busy"] = False
+        fut.add_done_callback(fin)
+
+    def _demo(self, t, ix, x):
+        now = time.time()
+        a = {}
+        for n, r in ix.items():
+            for k in ("in", "out"):
+                b = r.get(f"{k}_bps")
+                if b is None and r.get("oper") == 1:         # بررسی عادی اول هنوز نرخ ندارد
+                    b = (r.get("speed") or 1_000_000_000) * 0.05
+                if b is not None:
+                    a[f"if:{n}:{k}"] = round(b * random.uniform(0.6, 1.5))  # nosec B311 — داده‌ی نمایشی
+        self._store(t["id"], a, x, now)
+
+    def _done(self, tid, ix, vals, x, now):
+        a, live = {}, {}
+        for n, v in vals.items():
+            r = ix.get(n) or {}
+            wrap = 2 ** (r.get("bits") or 64)
+            p = x["prev"].get(n)
+            cur = (now, _num(v.get("in")), _num(v.get("out")))
+            if p and 0 < now - p[0] < 600:
+                dt = now - p[0]
+                for j, k in ((1, "in"), (2, "out")):
+                    if cur[j] is None or p[j] is None:
+                        continue
+                    d = cur[j] - p[j]
+                    if d < 0:
+                        d += wrap if wrap == 2 ** 32 else 0      # چرخش شمارنده‌ی ۳۲ بیتی؛ ۶۴ بیتی منفی = ریست
+                    if d >= 0:
+                        a[f"if:{n}:{k}"] = round(d * 8 / dt)
+            x["prev"][n] = cur
+            live[n] = (a.get(f"if:{n}:in"), a.get(f"if:{n}:out"), _num(v.get("oper")))
+        self._store(tid, a, x, now, live)
+
+    def _store(self, tid, a, x, now, live=None):
+        x["err"] = ""
+        x["last"] = now
+        if live:                                     # جدول زنده‌ی پورت‌ها هم تازه‌تر شود
+            with self.rt._lock:
+                lv = self.rt.live.get(tid) or {}
+                lv["ft"] = round(now)               # 1.59.15: رابط با تغییر ft می‌فهمد داده‌ی سریع تازه است
+                for r in lv.get("ifs") or []:
+                    v = live.get(r["name"])
+                    if v:
+                        if v[0] is not None:
+                            r["in_bps"] = v[0]
+                        if v[1] is not None:
+                            r["out_bps"] = v[1]
+                        r["fast"] = round(now)
+        if a:
+            self.rt.ts.put([("sf", tid, {"t": round(now, 1), "a": a})])
+
+    def series(self, tid, since, until, keys, now, names):
+        """None اگر این درخواست مال پایش سریع نیست (کلید غیر پورت سریع، بازه‌ی بلند، یا قدیمی‌تر از نگهداری)."""
+        keys = [str(k) for k in keys][:40]
+        if not keys or until - since > self.MAX_SPAN:
+            return None
+        names = set(names or [])
+        if not names or not all(k.startswith("if:") and k.rsplit(":", 1)[0][3:] in names for k in keys):
+            return None
+        cf = self.cfg()
+        if since < now - cf["keep_s"] * 86400 + 60:
+            return None
+        from . import trange
+        span = until - since
+        step = next((s for s in self.STEPS if s >= cf["interval"] and span / s <= self.TARGET), None)
+        if step is None:
+            return None
+        start, nb = trange.grid(since, until, step)
+        acc = {k: [[0.0, 0, None] for _ in range(nb)] for k in keys}
+        for rec in self.rt.ts.get("sf", int(tid), start, until):
+            i = int((rec["t"] - start) // step)
+            if not 0 <= i < nb:
+                continue
+            for k in keys:
+                v = (rec.get("a") or {}).get(k)
+                if v is not None:
+                    s_ = acc[k][i]
+                    s_[0] += v
+                    s_[1] += 1
+                    s_[2] = v if s_[2] is None else max(s_[2], v)
+        return {"step": step, "since": since, "until": until, "res": f"{step}s", "fast": True,
+                "times": [start + i * step for i in range(nb)],
+                "data": {k: {"avg": [round(s_[0] / s_[1], 2) if s_[1] else None for s_ in v],
+                             "max": [round(s_[2], 2) if s_[2] is not None else None for s_ in v]} for k, v in acc.items()}}

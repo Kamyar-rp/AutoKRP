@@ -74,7 +74,7 @@ def start_control(info, stop, on_show=None):
                         continue
                     if cmd == "INFO":
                         from autokrp import winsvc
-                        c.sendall(json.dumps({"headless": bool(info.get("headless")), "url": info.get("url"),
+                        c.sendall(json.dumps({"pid": os.getpid(), "headless": bool(info.get("headless")), "url": info.get("url"),
                                               "port": info.get("port"), "fw": winsvc.fw_live()}).encode("utf-8"))
                     elif cmd == "SHOW" and on_show:
                         c.sendall(b"OK")
@@ -131,25 +131,151 @@ def _status_pos(w=620, h=None):
         return {}
 
 
-def _resume_server():
+def _resume_server(wait=120):
     """1.59.7: بعد از به‌روزرسانی با فایل نصبی: اگر --quit-running سرور پس‌زمینه را بسته بود، تسک دوباره اجرا می‌شود
-    (مانیتورینگ تا ری‌استارت بعدی ویندوز خاموش نمی‌ماند)."""
+    (مانیتورینگ تا ری‌استارت بعدی ویندوز خاموش نمی‌ماند).
+    1.59.17 (V2): فایل شامل pid سرور قبلی است؛ تا آن پردازه نرفته (قفل تک‌نمونه هنوز دست اوست) تسک اجرا نمی‌شود،
+    و فایل فقط وقتی پاک می‌شود که سرور واقعاً بالا آمد (پورت کنترل پاسخ داد)."""
+    import time as _t
     f = paths.root() / APP_ID / RESUME_FILE
     if not f.is_file():
         return 0
     try:
-        f.unlink()
-    except OSError:
-        pass
+        pid = int(f.read_text(encoding="ascii").strip() or 0)
+    except (OSError, ValueError):
+        pid = 0
+    t0 = _t.time()
+    while pid and _pid_alive(pid) and _t.time() - t0 < wait:
+        _t.sleep(0.5)
+    if pid and _pid_alive(pid):
+        return 1                                    # هنوز بسته نشده؛ فایل می‌ماند تا اجرای بعدی
     from autokrp import winsvc
     if not (winsvc.supported() and winsvc.installed()):
+        try:
+            f.unlink()
+        except OSError:
+            pass
         return 0
-    return 0 if winsvc.run_now() else 1
+    if not winsvc.run_now():
+        return 1
+    t1 = _t.time()
+    while _t.time() - t1 < 40:
+        if control("INFO", False, timeout=2) is not None:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+            return 0
+        _t.sleep(1)
+    return 1
+
+
+BGWIN_FILE = ".bgwin_pid"       # 1.59.15: پنجره‌ی «سرور (پس‌زمینه)» (پردازه‌ی جدا) pid خودش را اینجا می‌نویسد
+
+
+def _pid_alive(pid):
+    """پردازه‌ی pid هنوز زنده است؟ (ویندوز: OpenProcess + WaitForSingleObject؛ POSIX: kill 0)"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x00100000 | 0x1000, False, pid)      # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            return k.WaitForSingleObject(h, 0) == 0x102          # WAIT_TIMEOUT = هنوز در حال اجرا
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    try:                         # zombie (فرزند تمام‌شده‌ی پردازه‌ی تست) زنده حساب نشود
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+    except OSError:
+        return True
+
+
+def _kill_pid(pid):
+    try:
+        if os.name == "nt":
+            import subprocess
+            subprocess.run(["taskkill", "/PID", str(int(pid)), "/F"], capture_output=True, timeout=10,   # nosec B603 B607 — فقط pid خود برنامه
+                           creationflags=0x08000000)
+        else:
+            os.kill(int(pid), 15)
+    except Exception:  # noqa — بهترین‌تلاش
+        pass
+
+
+def _pid_exe(pid):
+    """مسیر فایل اجرایی پردازه‌ی pid (None = معلوم نشد)."""
+    try:
+        pid = int(pid)
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x1000, False, pid)               # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return None
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                n = wintypes.DWORD(1024)
+                if not k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                    return None
+                return buf.value
+            finally:
+                k.CloseHandle(h)
+        return os.path.realpath(f"/proc/{pid}/exe")
+    except Exception:  # noqa — بهترین‌تلاش
+        return None
+
+
+def _same_exe(a, b):
+    if not a or not b:
+        return False
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _bgwin_pid(d):
+    try:
+        return int((d / BGWIN_FILE).read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _watch_server(demo, on_lost, every=1.0, misses=3):
+    """1.59.15: پنجره‌ی پس‌زمینه با رفتن سرور خودش بسته شود (قبلاً با STOP نصب‌کننده زنده می‌ماند و exe را قفل می‌کرد)."""
+    import threading
+    import time as _t
+
+    def loop():
+        bad = 0
+        while True:
+            _t.sleep(every)
+            bad = bad + 1 if control("INFO", demo, timeout=2) is None else 0
+            if bad >= misses:
+                on_lost()
+                return
+    th = threading.Thread(target=loop, name="bg-watch", daemon=True)
+    th.start()
+    return th
 
 
 def _quit_running(wait=25):
     """1.52: بستن نمونه‌ی در حال اجرا (کلاینت، سرور پنجره‌دار یا پس‌زمینه، Demo) پیش از به‌روزرسانی با فایل نصبی.
-    فقط با توکن همین کاربر ویندوز (CTL_FILE)؛ پوشه‌ی داده‌ای نمی‌سازد. خروجی ۰ = چیزی در حال اجرا نماند."""
+    فقط با توکن همین کاربر ویندوز (CTL_FILE)؛ پوشه‌ی داده‌ای نمی‌سازد. خروجی ۰ = چیزی در حال اجرا نماند.
+    1.59.15: انتظار روی خود پردازه (pid از INFO) نه روی پورت (صف listen بعد از STOP پر می‌شد و «بسته شد» دروغ بود)؛
+    پنجره‌ی پس‌زمینه‌ی جدا هم بسته می‌شود."""
     import time as _t
     left = 0
     for demo in (False, True):
@@ -157,29 +283,51 @@ def _quit_running(wait=25):
         if not (d / CTL_FILE).is_file():
             continue
         paths.set_demo(demo)
-        headless = False
-        if not demo:
-            try:
-                headless = bool(json.loads(control("INFO", demo) or b"{}").get("headless"))
-            except ValueError:
-                pass
+        headless, pid = False, 0
+        raw = control("INFO", demo)
+        try:
+            inf = json.loads(raw or b"{}")
+            headless, pid = bool(inf.get("headless")), int(inf.get("pid") or 0)
+        except (ValueError, TypeError):
+            pass
         if control("STOP", demo) is None:
             continue
-        if headless:
+        if headless and not demo:
             # 1.59.7: سرور پس‌زمینه (تسک) بسته شد؛ نصب‌کننده بعد از کپی با --resume-server دوباره اجرایش می‌کند
             try:
-                (d / RESUME_FILE).write_text("1", encoding="ascii")
+                (d / RESUME_FILE).write_text(str(pid or 0), encoding="ascii")
             except OSError:
                 pass
         t0 = _t.time()
         while _t.time() - t0 < wait:
-            try:
-                socket.create_connection(("127.0.0.1", LOCK_PORTS[demo]), timeout=1).close()
-            except OSError:
-                break
-            _t.sleep(0.5)
+            if pid:
+                if not _pid_alive(pid):
+                    break
+            else:
+                try:
+                    socket.create_connection(("127.0.0.1", LOCK_PORTS[demo]), timeout=1).close()
+                except OSError:
+                    break
+            _t.sleep(0.3)
         else:
             left += 1
+        w = _bgwin_pid(d)
+        if w and w != os.getpid() and not _same_exe(_pid_exe(w), sys.executable):
+            # 1.59.17 (V3): pid فایل کهنه (پردازه‌ی دیگری که شماره‌اش دوباره استفاده شده) هرگز کشته نمی‌شود
+            try:
+                (d / BGWIN_FILE).unlink()
+            except OSError:
+                pass
+            w = 0
+        if w and w != os.getpid():
+            t1 = _t.time()
+            while _pid_alive(w) and _t.time() - t1 < 8:       # خودش با نبودن سرور بسته می‌شود
+                _t.sleep(0.3)
+            if _pid_alive(w):
+                _kill_pid(w)
+                _t.sleep(1)
+                if _pid_alive(w):
+                    left += 1
     return 1 if left else 0
 
 
@@ -248,7 +396,7 @@ VER_FILE = ".app_version"
 UPG_DIR = "upgrade_backups"
 UPG_KEEP = 2
 # فایل‌های بالای پوشه‌ی داده که در پشتیبان پیش از به‌روزرسانی نمی‌آیند (موقت/کنترل)؛ زیرپوشه‌ها هم نمی‌آیند
-_UPG_SKIP = {".ctl_token", VER_FILE, ".resume_task", "terms_accepted.json"}
+_UPG_SKIP = {".ctl_token", VER_FILE, ".resume_task", BGWIN_FILE, "terms_accepted.json"}
 _FIRST_RUN_FILES = {".mode", ".lang", ".location"}     # 1.59.10: فقط انتخاب‌های اولین اجرا (G7)
 
 
@@ -781,6 +929,23 @@ def _run_server(args):
     headless = bool(args.headless)
     if not single_instance(args.demo):
         if headless:
+            # 1.59.13: خروج بی‌صدا نه؛ برای Task Scheduler/خط فرمان علت روشن باشد (همه‌ی بیلدها یک قفل دارند: یک نمونه در هر سیستم)
+            msg = ("AutoKRP is already running on this computer (another instance holds the single-instance lock); "
+                   "this --headless start was skipped.")
+            # 1.59.15: در exe بدون کنسول sys.stderr برابر None است ← نوشتن بدون شرط کرش می‌کرد و پردازه باز می‌ماند
+            try:
+                if sys.stderr:
+                    sys.stderr.write(msg + "\n")
+            except Exception:
+                pass
+            try:
+                from autokrp import paths as _p
+                d = _p.data_dir() / "logs"
+                d.mkdir(parents=True, exist_ok=True)
+                with open(d / "duplicate_start.txt", "a", encoding="utf-8") as f:
+                    f.write(_t.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+            except Exception:
+                pass
             return 1
         return _background_window(args)
     atrest.set_server_mode(True)
@@ -915,7 +1080,27 @@ def _background_window(args):
     status = _status_html(paths.L("سرور AutoKRP در پس‌زمینه", "AutoKRP server in the background"), urls, _cert_fp(), note)
     webview.create_window(paths.L("AutoKRP — سرور (پس‌زمینه)", "AutoKRP — Server (background)"), html=status, js_api=api, width=620, height=STATUS_H,
                           background_color="#0b1622", **_status_pos())
-    webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+    pf = paths.data_dir() / BGWIN_FILE
+    try:
+        pf.write_text(str(os.getpid()), encoding="ascii")
+    except OSError:
+        pass
+
+    def server_gone():
+        for w in list(webview.windows):
+            try:
+                w.destroy()
+            except Exception:  # noqa — پنجره همزمان بسته شده
+                pass
+    _watch_server(args.demo, server_gone)
+    try:
+        webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+    finally:
+        try:
+            if _bgwin_pid(pf.parent) == os.getpid():
+                pf.unlink()
+        except OSError:
+            pass
     return 0
 
 
@@ -948,7 +1133,7 @@ def _remove_own_service():
     AutoKRP کنار این نصب ممکن است همان نام تسک را داشته باشد). خروجی همیشه ۰.
     1.59.9: فایل‌های موقتی که خود نصب‌کننده ساخته (.svc_result، .resume_task) پاک می‌شوند؛ هیچ داده‌ی دیگری دست نمی‌خورد."""
     from autokrp import winsvc
-    for n in (".svc_result", RESUME_FILE):
+    for n in (".svc_result", RESUME_FILE, BGWIN_FILE):
         try:
             (paths.data_dir() / n).unlink()
         except OSError:

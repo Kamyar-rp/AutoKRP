@@ -2,6 +2,73 @@
 
 All notable changes are listed here. The project follows [Semantic Versioning](https://semver.org/) from the first public release.
 
+## [1.59.19] — 2026-12-01
+
+### Fixed
+- **Installer:** a leftover `_internal.old` from an earlier failed update can no longer destroy a healthy install: the setup restores only what it moved itself, never reuses a leftover folder (it is deleted, or another name is used) and always tries to start the server again when the program is intact. Leftover `_internal.old*` / `_internal.bad-*` folders are cleaned after a successful update.
+- **Security (desktop app):** in "Full lock" the API bridge now refuses everything except unlocking (before, settings and monitors could be changed from the keyboard), and the sidebar and content behind the lock screen can no longer be focused.
+- **Event rules:** the regular-expression check now analyses the pattern structure instead of its look, so normal patterns such as `(\d{1,3}\.){3}\d{1,3}` or `(port \d+, )*down` are accepted while exponential ones such as `(a|a)+$`, `((a+))+$` or `(.*a)+$` are rejected.
+- **Trap/Syslog alerts:** at most 20 alerts per device per 5 minutes (one message tells that the rest is only counted); the history row now shows the number of suppressed similar alerts.
+- **Trap/Syslog status:** the receiver status is rebuilt from the current errors (no stale or duplicated "access denied" text after a reopen); a busy TCP port is described as "in use or access denied".
+- **File transfer:** deleting a non-empty folder shows a clear message instead of a raw server error.
+- **Interface:** the "no recovery code" button is no longer cut off in the English sidebar.
+
+## [1.59.18] — 2026-11-28
+
+### Fixed
+- **Installer, failure in the middle of the copy:** the previous program is now put back completely (program file and `_internal` folder). A half-copied folder that is locked is renamed to `_internal.bad-N`; as a last resort the old files are copied back with robocopy. Nothing is deleted before a successful update.
+- **Installer, repair install:** a damaged install (for example a missing `base_library.zip` or UI) is detected and repaired instead of hanging; closing a running copy has a 100-second limit and a broken program file no longer blocks the repair.
+- **Trap/Syslog receiver:** generic Syslog messages without a rule name are no longer suppressed after the first one (similar messages are grouped with digits ignored, and the next alert says how many were suppressed); a busy or forbidden port is retried every 60 seconds with a clear message; rules with nested repetition (like `(a+)+`) are rejected.
+- **Settings:** the Trap/Syslog, Active Directory and audit-forwarding forms now ask before being discarded when you leave the page, and the top Save button saves them.
+- **Web login:** a second submit (double Enter) while the first is in progress is ignored; the login history shows the browser, version and system (for example "Edge 142 / Windows").
+
+## [1.59.17] — 2026-11-28
+
+### Fixed
+- **Installer, failed update:** the installer no longer deletes the old program files before the copy. They are set aside (`_internal.old`) and removed only after a successful update; if the setup fails or is cancelled they are put back, so the installed program keeps working. Before anything is changed it checks that the program file can be replaced (otherwise it stops with a clear message), and a "repair" install works even when the old program folder is damaged. The server is started again only when the program is intact, and the installer no longer waits for it.
+- **Installer, slow server shutdown:** if the old server needs more than 25 seconds to close, the setup stops without changes and starts the server again only after the old process is really gone; the restart request is kept until the server is confirmed running.
+- **Closing a running copy:** a stale process id of the "Server (background)" window is checked against the program file before anything is closed, so an unrelated program is never stopped.
+- **SNMP device → Ports:** an open port chart now refreshes by itself (at most every 25 seconds) without rebuilding the card.
+- **Settings:** leaving the Settings page from the side menu with an unsaved form (Web server, Auto lock) asks first.
+- **Sign-in history:** each web sign-in row now shows a short session id and the browser, so repeated sign-ins can be told apart.
+
+## [1.59.16] — 2026-11-28
+
+### Fixed
+- **Updating with the setup file while the server runs in the background** could fail (exit code 5, "file in use") and leave the server off: the separate "Server (background)" window kept the program file locked. `--quit-running` now closes that window too and waits for the real process to exit (not the port). If something still runs, the setup stops before copying anything and starts the server again; a cancelled or failed setup also starts the background server again.
+- **SNMP device → Ports tab with fast polling:** the table is updated in place every few seconds. Scroll position, focus, the open port chart and the auto-refresh list no longer jump.
+- **Settings → Security:** "Undo changes" also reverts the Web server and Auto lock forms; leaving the tab with an unsaved form of this kind asks first; the range error names the field as shown in the page (no technical key).
+
+## [1.59.15] — 2026-11-28
+
+### Fixed
+- **Settings → Security → Web server:** the session idle timeout and the block duration were not saved by the big top "Save settings" button (only the small "Save" under the box worked, and the page then showed the old values). The top button now saves that form too; the same for the client's "Auto lock" field. The two labels are clearer ("Block duration after failed sign-ins").
+- **Second `--headless` start without a console** crashed with "'NoneType' object has no attribute 'write'" and stayed open; it now exits with code 1 and writes the reason to `logs/duplicate_start.txt`.
+- **Fast port polling:** the in/out columns of the ports table now refresh every polling interval (they used to wait for the next normal check); the "⚡ n/8" tag updates right after ticking a port; chart captions under 60 s read "Each point = 5 s".
+- **SSH:** a device that accepts the login but never shows a prompt is now cut off at the timeout you set, and "Stop" works at any moment (≤ 2 s) with the message "cancelled" instead of "timeout". A silent port gives a clear message instead of "Error reading SSH protocol banner".
+
+### Changed
+- The monitoring-only build starts with a 12-hour idle timeout for new installs (existing installs keep their value). For a wall display use a read-only account with "Wall display (NOC)".
+- Removed the "My tools" button; tools hidden through it earlier are visible again.
+
+## [1.59.14] — 2026-11-28
+
+### Added
+- **Fast port polling (SNMP):** tick ⚡ next to an important port in an SNMP device's "Ports" tab (or list it in the device dialog) and its traffic and status are read every 5 seconds, while the rest of the device keeps its normal check (for example every minute). Only those ports are read, with one small request, so the device load stays low. Up to 8 ports per device; total limit, interval (5–60 s) and how long the 5-second data is kept (default 7 days) are in Settings → Monitoring. Port charts up to 24 hours use the 5-second data with true peaks; longer ranges and older data use the device's normal history. Works with file, MySQL/MariaDB and PostgreSQL storage.
+- **Terminal → file transfer:** a "File transfer" button in the terminal opens SFTP to the same server as the same user, on the terminal's own SSH connection (no new sign-in, also for temporary connections), in the terminal's current folder when the prompt shows it. "Back to terminal" returns to the same session.
+
+## [1.59.13] — 2026-11-27
+
+### Fixed
+- **SSH / device backup:** a refused connection on Windows showed raw text ("ConnectionRefusedError … Unknown error"); it now says the connection was refused. Unreachable and reset connections also get short messages.
+- **SSH timeout is respected while connecting.** The whole connection phase (host key, connect, sign-in) now ends within the timeout you set; before, internal timeouts added up (an 8-second timeout could take over 20 seconds on a silent device).
+- **Stopping an SSH run on a silent device is immediate** (about 1 second instead of about 10).
+- **Master password setup:** clicking "Continue" right after typing the password could do nothing the first time.
+
+### Added
+- Settings → Data folder shows the log status: size, last write and any log write errors (also written to `logs/log_errors.txt`, without log content). Successful web sign-ins are logged.
+- A second `--headless` server start now explains on the console why it stopped (another AutoKRP is already running on this computer).
+
 ## [1.59.12] — 2026-11-26
 
 ### Fixed

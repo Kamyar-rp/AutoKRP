@@ -97,15 +97,22 @@ async function monEventsSettings(box) {
   const bindRules = () => $$("[data-evdel]", box).forEach((b) => (b.onclick = () => b.closest(".ev-rule").remove()));
   bindRules();
   $("#evRuleAdd", box).onclick = () => { $("#evRules", box).insertAdjacentHTML("beforeend", evRuleRow({ match: "", level: "crit" })); bindRules(); };
-  $("#evSave", box).onclick = (e) => withSpin(e.currentTarget, async () => {
+  const collectEv = () => {
     const v = (id) => $("#ev_" + id, box);
-    const cfg = { trap_enabled: v("trap_enabled").checked, trap_port: v("trap_port").value, syslog_enabled: v("syslog_enabled").checked, syslog_port: v("syslog_port").value,
+    return { trap_enabled: v("trap_enabled").checked, trap_port: v("trap_port").value, syslog_enabled: v("syslog_enabled").checked, syslog_port: v("syslog_port").value,
       syslog_tcp: v("syslog_tcp").checked, bind: v("bind").value, communities: v("communities").value.split("\n"), sources: v("sources").value.trim().split(/\s+/).filter(Boolean),
       allow_unknown: v("allow_unknown").checked, min_store: Number(v("min_store").value), forti_traffic: v("forti_traffic").checked, alert_level: v("alert_level").value,
       keep_days: v("keep_days").value, rules: $$(".ev-rule", box).map((x) => ({ match: $("[data-k='m']", x).value, level: $("[data-k='l']", x).value })).filter((x) => x.match.trim()) };
-    const x = await api("mon_events_cfg_save", cfg); if (!x.ok) return toast(x.error, "error");
+  };
+  const evBase = JSON.stringify(collectEv());
+  const saveEv = async () => {
+    const x = await api("mon_events_cfg_save", collectEv()); if (!x.ok) { toast(x.error, "error"); return false; }
     toast("ذخیره شد؛ گیرنده‌ها تا چند ثانیه دوباره راه‌اندازی می‌شوند", "ok"); setTimeout(() => monEventsSettings(box), 2500);
-  });
+    return true;
+  };
+  // 1.59.18 (M3): فرم جدا؛ هم دکمه‌ی بالای «ذخیره‌ی تنظیمات» ذخیره‌اش کند هم رفتن از صفحه با تغییر ذخیره‌نشده بپرسد
+  regSideSave("monev", { dirty: () => box.isConnected && JSON.stringify(collectEv()) !== evBase, save: saveEv });
+  $("#evSave", box).onclick = (e) => withSpin(e.currentTarget, saveEv);
 }
 function evRuleRow(x) {
   return `<div class="row ev-rule" style="gap:6px;margin-bottom:6px"><input data-k="m" class="ltr" style="flex:1" value="${esc(x.match || "")}" placeholder="مثلاً %SEC_LOGIN-4-LOGIN_FAILED یا fgTrapIpsSignature" data-nodirty>

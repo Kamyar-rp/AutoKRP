@@ -499,15 +499,16 @@ function showCode(r){const F=document.getElementById("fields"),B=document.getEle
  MODE="saved";B.textContent="ذخیره کردم؛ رفتن به ورود";const L=document.getElementById("fl");if(L)L.hidden=true;}
 (async()=>{const st=await j("/auth/status");MODE=st.initialized?"login":(st.local?"setup":"remote");fields();})();
 document.getElementById("fl").addEventListener("click",()=>{MODE=MODE==="recover"?"login":"recover";document.getElementById("e").textContent="";fields();});
-document.getElementById("f").addEventListener("submit",async(ev)=>{ev.preventDefault();const e=document.getElementById("e"),B=document.getElementById("btn");e.textContent="";
+let BUSY=false,GO=false;
+document.getElementById("f").addEventListener("submit",async(ev)=>{ev.preventDefault();if(BUSY)return;BUSY=true;const e=document.getElementById("e"),B=document.getElementById("btn");e.textContent="";
  if(MODE==="saved"){location.href="/";return;}
  const u=document.getElementById("u").value.trim(),p=document.getElementById("p").value;B.disabled=true;
  try{if(MODE==="recover"){if(p!==document.getElementById("p2").value){e.textContent="رمز و تکرار آن یکی نیستند.";return;}
    const r=await j("/auth/recover",{username:u,code:document.getElementById("c").value,password:p});if(!r.ok){e.textContent=r.error;return;}showCode(r);return;}
   if(MODE==="setup"){if(p!==document.getElementById("p2").value){e.textContent="رمز و تکرار آن یکی نیستند.";return;}
-   const r=await j("/auth/setup",{username:u,password:p});if(!r.ok){e.textContent=r.error;return;}location.href="/";return;}
- const r=await j("/auth/login",{username:u,password:p});if(!r.ok){e.textContent=r.error;document.getElementById("p").select();return;}location.href="/";}
- finally{B.disabled=false;}});
+   const r=await j("/auth/setup",{username:u,password:p});if(!r.ok){e.textContent=r.error;return;}GO=true;location.href="/";return;}
+ const r=await j("/auth/login",{username:u,password:p});if(!r.ok){e.textContent=r.error;document.getElementById("p").select();return;}GO=true;location.href="/";}
+ finally{if(!GO){BUSY=false;B.disabled=false;}}});
 """ % CSRF_HEADER
 
 # shim index.html: window.pywebview.api → POST /api/<m> با توکن CSRF (توکن و نام کاربر از meta؛ بدون اسکریپت درون‌خطی)
@@ -562,6 +563,22 @@ DEADLINES = _Deadlines()
 HEADER_SECS = 30                 # دست‌دادن TLS + خط درخواست + هدرها (و انتظار اتصال keep-alive بی‌کار)
 BODY_SECS = 30                   # بدنه: این مقدار + زمان لازم با حداقل سرعت BODY_MIN_RATE
 BODY_MIN_RATE = 32 * 1024
+
+
+def _ua_short(ua):
+    """1.59.18 (I4): «Edge 142 / Windows» به‌جای بریدن User-Agent در ۷۰ نویسه."""
+    ua = str(ua or "")
+    br = ""
+    for pat, name in ((r"Edg(?:e|A|iOS)?/(\d+)", "Edge"), (r"OPR/(\d+)", "Opera"), (r"Firefox/(\d+)", "Firefox"), (r"Chrome/(\d+)", "Chrome"),
+                      (r"Version/(\d+)[^)]*Safari", "Safari"), (r"curl/([\d.]+)", "curl"), (r"python-requests/([\d.]+)", "python-requests")):
+        m = re.search(pat, ua)
+        if m:
+            br = f"{name} {m.group(1)}"
+            break
+    osn = next((n for pat, n in (("Windows", "Windows"), ("Android", "Android"), ("iPhone|iPad", "iOS"), ("Mac OS X|Macintosh", "macOS"),
+                                 ("CrOS", "ChromeOS"), ("Linux", "Linux")) if re.search(pat, ua)), "")
+    out = " / ".join(x for x in (br, osn) if x)
+    return _log_safe(out or ua[:40]) or "-"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -936,9 +953,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:  # noqa — مثلاً MySQL در دسترس نیست
             log.error("bring_up failed: %s", e)
             return self._json({"ok": False, "error": f"راه‌اندازی ناموفق: {e}"}, 503)
-        CTX.api._store.add_history("security", "ورود", "ok", f"{rec['username']} از {ip} وارد شد", user=rec["username"], ip=ip)
-        CTX.worker.request_check()
         sid, _ = CTX.new_session({k: rec.get(k) for k in ("username", "role", "tools", "disabled", "shared_devices", "perms_v", "source")}, ip)
+        # 1.59.17: شناسه‌ی کوتاه نشست و مرورگر در ردیف ورود؛ تا ورودهای پشت‌سرهم از هم تشخیص داده شوند
+        ua = _ua_short(self.headers.get("User-Agent"))
+        CTX.api._store.add_history("security", "ورود", "ok", f"{rec['username']} از {ip} وارد شد — نشست {sid[:6]} — {ua}", user=rec["username"], ip=ip)
+        log.info("ورود وب: %s از %s (نشست %s)", _log_safe(rec["username"]), ip, sid[:6])      # 1.59.13: نشانه‌ی زنده بودن لاگ (F6)
+        CTX.worker.request_check()
         return self._json({"ok": True}, extra=self._cookie(sid))
 
     @staticmethod

@@ -218,7 +218,7 @@ def check_location(root):
         # پذیرفتن متن، پوشه‌ی پیش‌فرض ویندوز رد می‌شد
         # 1.59.8: .svc_result و .resume_task را نصب‌کننده (فایروال، --resume-server) پیش از اولین اجرا می‌سازد؛ قبلاً با نصب
         # همراه تسک فایروال، پوشه‌ی پیش‌فرض در اولین اجرا رد می‌شد
-        boot = (LOCATION_FILE, ".write_test", LANG_FILE, terms_file().name, ".svc_result", ".resume_task")
+        boot = (LOCATION_FILE, ".write_test", LANG_FILE, terms_file().name, ".svc_result", ".resume_task", ".bgwin_pid")
         if any(x.name not in boot for x in d.iterdir()) and not has_app_data(d):
             # RESET کل این زیرپوشه را پاک می‌کند؛ پس پوشه‌ی پر با داده‌ی ناشناخته هرگز پذیرفته نمی‌شود
             raise ValueError(f"پوشه‌ی {d} از قبل هست و داده‌ی AutoKRP نیست؛ پوشه‌ی دیگری انتخاب کنید.")

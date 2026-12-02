@@ -1475,3 +1475,6 @@ html[dir=rtl] .ipx-chip { padding: 3px 10px 3px 4px; }
 .dplus-pop select, .dplus-pop .input { width: 100%; }
 .dplus-pop .dplus-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dplus-f { justify-content: flex-end; gap: 6px; }
+
+/* 1.59.19: دکمه‌ی «کد بازیابی» در نوار کناریِ انگلیسی بریده نشود */
+#recBadge { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; height: auto; }
